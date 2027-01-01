@@ -1,0 +1,12 @@
+# Your private Panhue rules. This file stays on your computer.
+# Remove the "#" in front of a line, change the name, then open a new pane.
+
+# Color SSH to one of your machines (the name you type after "ssh"):
+# remote   ssh my-server
+# remote   ssh *.example.com
+
+# Color every SSH connection:
+# remote   ssh *
+
+# A long-running command of your own:
+# serving  my-server-command start

@@ -1,0 +1,704 @@
+#!/bin/zsh -f
+# Install, check or undo Panhue. Run "./install --help" for the choices.
+
+emulate -R zsh
+setopt extended_glob pipe_fail
+zmodload zsh/mapfile
+
+src=${0:A:h}
+dest="$HOME/.local/share/panhue"
+backups="$HOME/.local/share/panhue-backups"
+rules_dir="$HOME/.config/panhue"
+zshrc=""
+stamp="$(command date +%Y%m%d-%H%M%S)-$$"
+
+begin='# >>> panhue >>>'
+end='# <<< panhue <<<'
+loader="$begin
+[[ -r \"\$HOME/.local/share/panhue/current/core/panhue.zsh\" ]] && source \"\${\${:-\$HOME/.local/share/panhue/current/core/panhue.zsh}:A}\"
+$end
+"
+title_begin='# >>> panhue titles >>>'
+title_end='# <<< panhue titles <<<'
+
+die() { print -u2 -r -- "$*"; exit 1 }
+
+usage() {
+  print -r -- "Usage:
+  ./install --check                 report what would change; changes nothing
+  ./install                         install, after backing up your startup file
+  ./install --take-over-wrappers    install; Panhue owns colors and titles
+  ./install --keep-wrappers         install; your own color functions stay active
+  ./install --show-titles [--yes]   preview, then make Ghostty's title bar visible
+  ./install --connect               connect to OpenAI for AI titles (optional)
+  ./install --status                show the AI title connection
+  ./install --disconnect            remove the AI title connection
+  ./install --privacy               read the ChatGPT sign-in privacy notice
+  ./install --accounts              list or remove saved ChatGPT accounts
+  ./install --manage-usage          open ChatGPT's usage settings
+  ./install --resume                ask ChatGPT again after a pause
+  ./install --uninstall             remove what Panhue added"
+}
+
+# Each version lives in its own folder and "current" points at one. The startup
+# line resolves it before loading, so a shell reads one version throughout, and
+# old versions stay until undo. Undo removes only these names.
+program=(core/panhue.zsh core/themes.zsh core/rules.zsh core/ai.zsh ai/panhue_ai.py
+         rules/defaults.rules rules/private.example.rules README.md)
+records=(added-zshrc added-zshrc.created added-zshrc.path added-zshrc.target
+         added-ghostty added-ghostty.created added-ghostty.path added-ghostty.target)
+manifest="$dest/manifest"
+# Tells Panhue's list from another file that happens to have its name
+header='panhue manifest v1'
+
+# One install or undo at a time; the system drops the lock when its owner exits
+lock() {
+  local wait=${1:-0}
+  zmodload zsh/system
+  (umask 077; command mkdir -p "$backups" && : >>| "$backups/lock") || die "Could not create $backups."
+  typeset -g lock_fd
+  zsystem flock -t $wait -f lock_fd "$backups/lock" 2>/dev/null ||
+    die "Nothing changed. Another Panhue install or undo is running. Try again when it ends."
+}
+
+# True while a path still leads to the file, and the content, that were read
+unchanged() {
+  local file=$1 target=$2 content=$3
+  [[ "${file:A}" == "$target" ]] || return 1
+  if [[ -e "$target" ]]; then [[ "$mapfile[$target]" == "$content" ]]; else [[ -z "$content" ]]; fi
+}
+
+# Stages the new content beside the real file (through symlinks, keeping its
+# permissions) and swaps it in, so a failed write leaves the original whole.
+# With a third and fourth argument, the file must still be what was read.
+write_file() {
+  local target=${1:A} tmp="${1:A}.panhue-$$"
+  [[ ! -e "$tmp" && ! -L "$tmp" ]] || return 1
+  if [[ -e "$target" ]]; then command cp -p "$target" "$tmp" || return 1; fi
+  if print -rn -- "$2" >| "$tmp" && [[ "$mapfile[$tmp]" == "$2" ]] &&
+     { (( $# < 4 )) || unchanged "$1" "$4" "$3" } && command mv -f "$tmp" "$target"; then
+    return 0
+  fi
+  command rm -f "$tmp"
+  return 1
+}
+
+# The undo command is Panhue's only while it is byte for byte the copy recorded
+# with the backups of the install its last line names. The record is kept for good,
+# so the command is still known after an undo has removed the list.
+our_command() {
+  local file="$dest/install"
+  [[ -f "$file" && ! -L "$file" ]] || return 1
+  local last=${${mapfile[$file]%$'\n'}##*$'\n'}
+  [[ "$last" == '# Installed as '[0-9-]## ]] || return 1
+  local record="$backups/${last#'# Installed as '}/command"
+  [[ -f "$record" && "$mapfile[$record]" == "$mapfile[$file]" ]]
+}
+
+owned() {
+  if [[ "$1" == install ]]; then our_command; return; fi
+  [[ -f "$manifest" ]] && [[ $'\n'"$mapfile[$manifest]" == *$'\n'"$1"$'\n'* ]]
+}
+
+# Refuses to touch anything in the program folder that Panhue did not put there
+require_owned() {
+  local rel
+  for rel in "$dest" "$dest/versions" "$manifest"; do
+    [[ ! -L "$rel" ]] || die "Nothing changed. $rel is a link, which Panhue will not write through."
+  done
+  [[ ! -e "$manifest" ]] || { [[ -f "$manifest" ]] && [[ "$mapfile[$manifest]" == "$header"$'\n'* ]] } ||
+    die "Nothing changed. $manifest already exists and Panhue did not create it. Move it, then retry."
+  [[ ! -e "$dest/current" && ! -L "$dest/current" ]] || { [[ -L "$dest/current" ]] && owned current } ||
+    die "Nothing changed. $dest/current already exists and Panhue did not create it. Move it, then retry."
+  for rel in "$@"; do
+    [[ ! -L "$dest/$rel" ]] || die "Nothing changed. $dest/$rel is a link that Panhue did not create."
+    [[ ! -e "$dest/$rel" ]] || owned "$rel" ||
+      die "Nothing changed. $dest/$rel already exists and Panhue did not create it. Move it, then retry."
+  done
+}
+
+claim() {
+  local rel content="$header"$'\n'
+  [[ -f "$manifest" ]] && content=$mapfile[$manifest]
+  for rel in "$@"; do
+    [[ $'\n'"$content" == *$'\n'"$rel"$'\n'* ]] || content+="$rel"$'\n'
+  done
+  command mkdir -p "$dest" && write_file "$manifest" "$content" || die "Could not write $manifest."
+}
+
+# Puts back what an update that did not finish had changed
+restore_file() {
+  [[ -z "$2" || "$mapfile[$1]" == "$2" ]] || write_file "$1" "$2"
+}
+# Ends an update that left the earlier version selected. Its setup would delete a paused
+# ChatGPT sign-in before asking anything, so a connection that cannot be restored says so.
+abandon() {
+  remove_version $1
+  restore_file "$2" "$3" && die "$4 Nothing was updated."
+  die "$4 The earlier version is still selected and its AI connection is paused. Run ./install again before you connect."
+}
+switch_to() {
+  local next="$dest/.next-$$"
+  # -h: replace the link itself instead of moving into the folder it points to
+  command ln -s "$1" "$next" && command mv -fh "$next" "$dest/current" || { command rm -f "$next"; return 1 }
+}
+# Removes the files Panhue put in one version folder. Fails if one of them stays or
+# the folders are links; anyone else's file is left there and does not stop undo.
+remove_version() {
+  local dir="$dest/$1" rel
+  [[ "$1" == versions/[0-9-]## && ( -e "$dir" || -L "$dir" ) ]] || return 0
+  [[ ! -L "$dir" && ! -L "$dir/core" && ! -L "$dir/rules" && ! -L "$dir/ai" ]] || return 1
+  # Earlier versions shipped no notice, so a file of that name there is someone else's
+  if owned "notice/$1"; then
+    command rm -f "$dir/PRIVACY.md" 2>/dev/null
+    [[ ! -e "$dir/PRIVACY.md" && ! -L "$dir/PRIVACY.md" ]] || return 1
+  fi
+  for rel in $program settings.zsh; do
+    command rm -f "$dir/$rel" 2>/dev/null
+    [[ ! -e "$dir/$rel" && ! -L "$dir/$rel" ]] || return 1
+  done
+  command rmdir "$dir/core" "$dir/rules" "$dir/ai" "$dir" 2>/dev/null
+  return 0
+}
+
+# Sets reply to the installed versions Panhue recorded
+versions() {
+  reply=()
+  [[ -f "$manifest" ]] && reply=(${(M)${(f)mapfile[$manifest]}:#versions/*})
+}
+
+# Keeps each file's copy apart, as two of them may share a name
+backup() {
+  local file=$1 folder="$backups/$stamp/$2"
+  [[ -f "$file" ]] || return 0
+  (umask 077; command mkdir -p "$folder") && command cp -p "$file" "$folder/${file:t}" ||
+    die "Could not back up $file. It was not changed."
+  print -r -- "Backup: $folder/${file:t}"
+}
+
+# Sets REPLY to absent, intact or damaged for the marked block in a file, and
+# reply to the block's first and last line. Anything ambiguous counts as damaged.
+block_state() {
+  local file=$1 record=$2 first=$3
+  local last=${first//>>>/<<<} added="" line
+  REPLY=absent reply=()
+  [[ -f "$file" ]] || return 0
+  [[ -r "$file" ]] || die "Nothing changed. $file cannot be read."
+  local -a lines=("${(@f)mapfile[$file]}")
+  local -a firsts=("${(@M)lines:#$first}") lasts=("${(@M)lines:#$last}")
+  local -i from=${lines[(Ie)$first]} to=${lines[(Ie)$last]}
+  [[ -f "$record" ]] && added=${${mapfile[$record]#$'\n'}%$'\n'}
+  if (( ${#firsts} == 1 && ${#lasts} == 1 && from < to )); then
+    reply=($from $to)
+    if [[ -n "$added" && "${(pj:\n:)lines[from,to]}" == "$added" ]]; then REPLY=intact; else REPLY=damaged; fi
+  elif (( ${#firsts} || ${#lasts} )); then
+    REPLY=damaged
+  else
+    # With both markers gone, any line Panhue added may still be in effect
+    local -a inner=(${(f)added})
+    for line in ${inner:#\# (>>>|<<<)*}; do (( ${lines[(Ie)$line]} )) && REPLY=damaged; done
+    local -a loads=(${(M)lines:#[^\#]#share/panhue/*})
+    (( ! ${#loads} )) || REPLY=damaged
+  fi
+}
+
+# Shows the change only when both markers bound a few lines, never the whole file
+explain_damage() {
+  local file=$1 record=$2 first=$3
+  block_state "$file" "$record" "$first"
+  if [[ -f "$record" ]] && (( ${#reply} && reply[2] - reply[1] <= 10 )); then
+    local -a lines=("${(@f)mapfile[$file]}")
+    print -u2 -r -- "Difference between what Panhue added (<) and what is there now (>):"
+    command diff <(print -r -- "${${mapfile[$record]#$'\n'}%$'\n'}") <(print -rl -- "${(@)lines[reply[1],reply[2]]}") >&2
+  else
+    print -u2 -r -- "A panhue marker line is missing, repeated or moved, so the file's contents are not shown."
+  fi
+}
+
+# Appends a marked block and records exactly what was added, so undo can remove
+# it. Fourth and fifth arguments are the content and real path already checked.
+append_block() {
+  local file=$1 block=$2 record=$3 content="" added created=0 kind=startup
+  local target=${file:A}
+  [[ "$record" == *ghostty ]] && kind=ghostty
+  if [[ -e "$target" ]]; then content=$mapfile[$target]; else created=1; fi
+  (( $# < 4 )) || [[ "$content" == "$4" && "$target" == "$5" ]] || die "Nothing changed. $file changed just now. Run this again."
+  added=$block
+  [[ -n "$content" && "$content" != *$'\n' ]] && added=$'\n'$block
+  backup "$target" $kind
+  claim ${record:t} ${record:t}.created ${record:t}.path ${record:t}.target
+  command mkdir -p "${target:h}" || die "Could not create the folder for $file."
+  write_file "$record" "$added" && write_file "$record.created" "$created" &&
+    write_file "$record.path" "$file" && write_file "$record.target" "$target" ||
+    die "Could not record the change, so $file was not changed."
+  write_file "$file" "$content$added" "$content" "$target" ||
+    die "$file was not changed: it could not be written, or it changed just now. Run this again."
+}
+
+# The fourth argument is the content that was checked; anything else stops undo
+remove_block() {
+  local file=$1 record=$2 first=$3 content=$4 kind=startup
+  # Resolved when it was checked; resolving again would follow a link made since
+  local target=$file
+  [[ "$record" == *ghostty ]] && kind=ghostty
+  unchanged "$file" "$target" "$content" || die "$file changed just now, so it was not edited. Run this again."
+  block_state "$file" "$record" "$first"
+  [[ "$REPLY" != absent ]] || return 0
+  [[ "$REPLY" == intact ]] || die "The Panhue lines in $file were edited, so it was not changed."
+  local -a lines=("${(@f)content}")
+  local -a after=("${(@)lines[reply[2]+1,-1]}")
+  local -a kept=("${(@)lines[1,reply[1]-1]}" "${(@)after}")
+  local rest="${(pj:\n:)kept}"
+  # We added a line break only because the file had none at its end
+  [[ "$mapfile[$record]" == $'\n'* && ${#after} == 1 && -z "$after[1]" ]] && rest=${rest%$'\n'}
+  backup "$target" $kind
+  if [[ "$(<$record.created)" == 1 && -z "$rest" ]]; then
+    unchanged "$file" "$target" "$content" && command rm -f "$target" || die "Could not remove $file."
+  else
+    write_file "$file" "$rest" "$content" "$target" ||
+      die "$file was not changed: it could not be written, or it changed just now. Run this again."
+  fi
+  print -r -- "Removed Panhue's lines from $file"
+}
+
+# Sets zshrc to the startup file in use, without running any startup code
+find_zshrc() {
+  # Without running startup code, any code in .zshenv may have moved the file
+  if [[ -z "$ZDOTDIR" && -e "$HOME/.zshenv" ]]; then
+    [[ -r "$HOME/.zshenv" ]] || die "Nothing changed. $HOME/.zshenv cannot be read."
+    local -a lines=("${(@f)mapfile[$HOME/.zshenv]}")
+    local -a code=(${lines:#[[:space:]]#(\#*|)})
+    (( ! ${#code} )) ||
+      die "Nothing changed. Your .zshenv may move your startup file. Say where it is: ZDOTDIR=\$HOME ./install, or name the other folder."
+  fi
+  local recorded=""
+  [[ -f "$dest/added-zshrc.path" ]] && recorded="$(<$dest/added-zshrc.path)"
+  if [[ -n "$recorded" ]]; then
+    [[ -z "$ZDOTDIR" || "$ZDOTDIR/.zshrc" == "$recorded" ]] || [[ "$ZDOTDIR/.zshrc" -ef "$recorded" ]] ||
+      die "Nothing changed. Panhue is installed in $recorded, but ZDOTDIR now points to $ZDOTDIR. Uninstall first."
+    [[ "${recorded:A}" == "$(<$dest/added-zshrc.target)" ]] ||
+      die "Nothing changed. $recorded now leads to a different file than the one Panhue edited. Uninstall first."
+    zshrc=$recorded
+    return 0
+  fi
+  zshrc="${ZDOTDIR:-$HOME}/.zshrc"
+}
+
+# Sets reply to the names of color or title functions already in the startup file
+find_conflicts() {
+  reply=()
+  [[ -r "$zshrc" ]] || return 0
+  local line
+  for line in "${(@f)mapfile[$zshrc]}"; do
+    if [[ "$line" == [[:space:]]#(function[[:space:]]##|)(ghostty_apply_theme|ghostty_reset_theme|_ghostty_title)[[:space:]]#('()'|'{')* ]]; then
+      line=${line##[[:space:]]#(function[[:space:]]##|)}
+      reply+=(${line%%[[:space:]\(\{]*})
+    elif [[ "$line" == [[:space:]]#(source|.)[[:space:]]*ghostty-windows.zsh* ]]; then
+      reply+=("ghostty-windows.zsh (the earlier prototype)")
+    fi
+  done
+  reply=(${(u)reply})
+}
+
+ghostty_configs() {
+  local mac="$HOME/Library/Application Support/com.mitchellh.ghostty"
+  local xdg="${XDG_CONFIG_HOME:-$HOME/.config}/ghostty"
+  # In the order Ghostty reads them: a later file wins
+  reply=()
+  local file
+  for file in "$xdg/config" "$xdg/config.ghostty" "$mac/config" "$mac/config.ghostty"; do
+    [[ -f "$file" ]] && reply+=("$file")
+  done
+}
+
+# Sets REPLY to every settings file and its content, to notice a later change
+config_snapshot() {
+  local file
+  ghostty_configs
+  REPLY=""
+  for file in $reply; do REPLY+="$file"$'\0'"${file:A}"$'\0'"$mapfile[$file]"$'\0'; done
+}
+
+# Sets REPLY to the value Ghostty would use for a setting
+ghostty_setting() {
+  local key=$1 file line
+  REPLY=""
+  ghostty_configs
+  for file in $reply; do
+    for line in "${(@f)mapfile[$file]}"; do
+      [[ "$line" == [[:space:]]#${key}[[:space:]]#=* ]] || continue
+      REPLY=${${line#*=}##[[:space:]]#}
+      REPLY=${REPLY%%[[:space:]]#}
+      REPLY=${${REPLY#\"}%\"}
+    done
+  done
+}
+
+# A config-file line loads another file after this one, which can override Panhue's
+has_includes() {
+  local file
+  ghostty_configs
+  for file in $reply; do
+    local -a lines=("${(@f)mapfile[$file]}")
+    local -a included=(${(M)lines:#[[:space:]]#config-file[[:space:]]#=[[:space:]]#?*})
+    (( ! ${#included} )) || return 0
+  done
+  return 1
+}
+
+themes_dir() {
+  REPLY="${GHOSTTY_RESOURCES_DIR:-/Applications/Ghostty.app/Contents/Resources/ghostty}/themes"
+}
+
+check() {
+  print -r -- "Panhue check. Nothing is changed."
+  print -r -- "zsh: $ZSH_VERSION"
+  themes_dir
+  if [[ -d "$REPLY" ]]; then
+    local -a themes=($REPLY/*(N.))
+    print -r -- "Ghostty themes: ${#themes} found"
+  else
+    print -r -- "Ghostty themes: not found. Install Ghostty first."
+  fi
+  find_zshrc
+  block_state "$zshrc" "$dest/added-zshrc" "$begin"
+  case $REPLY in
+    intact) print -r -- "Startup file: $zshrc already loads Panhue" ;;
+    damaged) print -r -- "Startup file: the Panhue lines in $zshrc were edited. Install and undo will stop." ;;
+    absent) print -r -- "Startup file: $zshrc would be backed up and get 3 lines at its end" ;;
+  esac
+  print -r -- "Program folder: $dest"
+  if [[ -f "$rules_dir/rules" ]]; then
+    print -r -- "Private rules: $rules_dir/rules exists and is kept"
+  else
+    print -r -- "Private rules: $rules_dir/rules would be created from the example"
+  fi
+  find_conflicts
+  if (( ${#reply} )); then
+    print -r -- "Wrapper conflict: ${(j:, :)reply}"
+    print -r -- "  These also set colors or titles. Choose one when you install:"
+    print -r -- "  --take-over-wrappers  Panhue owns colors and titles. Your commands still run as before."
+    print -r -- "                        Add the SSH names you color today to $rules_dir/rules."
+    print -r -- "  --keep-wrappers       Your functions keep coloring while a command runs. Their titles"
+    print -r -- "                        may show the whole command, including anything secret in it."
+  else
+    print -r -- "Wrapper conflict: none found in $zshrc"
+  fi
+  if have_python; then
+    print -r -- "AI titles: optional. Installing at a terminal offers to connect; nothing is sent until you allow a project."
+  else
+    print -r -- "AI titles: need the Python in Apple's developer tools (xcode-select --install). The rest works without."
+  fi
+  if has_includes; then
+    print -r -- "Titles: your Ghostty settings load other files (config-file), so Panhue cannot tell"
+    print -r -- "        whether the title bar is hidden and will not edit them."
+    return 0
+  fi
+  ghostty_setting macos-titlebar-style
+  if [[ "$REPLY" == hidden ]]; then
+    print -r -- "Titles: your Ghostty title bar is hidden. Run ./install --show-titles to see titles."
+  fi
+}
+
+install() {
+  local choice=$1
+  [[ "$src" != "${dest:A}"(|/*) ]] || die "Run this from the folder you downloaded, not from $dest."
+  [[ -f "$src/core/panhue.zsh" ]] || die "Panhue's files are missing next to this script."
+  themes_dir
+  [[ -d "$REPLY" ]] || die "Ghostty's themes were not found. Install Ghostty first."
+
+  lock
+  find_zshrc
+  find_conflicts
+  if (( ${#reply} )) && [[ -z "$choice" && ! -f "$dest/current/settings.zsh" ]]; then
+    print -u2 -r -- "Stopped, nothing changed. Your startup file also sets colors or titles: ${(j:, :)reply}"
+    print -u2 -r -- "Run ./install --check, then install with --take-over-wrappers or --keep-wrappers."
+    exit 2
+  fi
+  local seen="" seen_target=${zshrc:A}
+  [[ -f "$zshrc" && -r "$zshrc" ]] && seen=$mapfile[$seen_target]
+  block_state "$zshrc" "$dest/added-zshrc" "$begin"
+  local state=$REPLY
+  [[ $state != damaged ]] ||
+    die "The Panhue lines in $zshrc were edited. Nothing changed. Restore them or delete them, then retry."
+  require_owned $records install
+
+  local version="versions/$stamp" rel
+  [[ ! -e "$dest/$version" && ! -L "$dest/$version" ]] || die "Nothing changed. $dest/$version already exists."
+  claim $version current notice/$version
+  command mkdir -p "$dest/$version/core" "$dest/$version/rules" "$dest/$version/ai" "$rules_dir" ||
+    die "Could not create $dest."
+  for rel in $program PRIVACY.md; do
+    command cp "$src/$rel" "$dest/$version/$rel" ||
+      { remove_version $version; die "Could not copy $rel. Nothing was updated." }
+  done
+  # The undo command keeps one path across versions; its last line names this install
+  local undo_command="$mapfile[$src/install]"$'\n'"# Installed as $stamp"$'\n'
+  (umask 077; command mkdir -p "$backups/$stamp") && write_file "$backups/$stamp/command" "$undo_command" ||
+    die "Could not prepare the undo command. Nothing was updated."
+  # Only a choice the person made is remembered
+  if [[ -n "$choice" ]]; then
+    write_file "$dest/$version/settings.zsh" "PANHUE_TAKE_OVER_WRAPPERS=$([[ $choice == take-over ]] && print 1 || print 0)"$'\n' ||
+      die "Could not save your choice. Nothing was updated."
+  elif [[ -f "$dest/current/settings.zsh" ]]; then
+    command cp "$dest/current/settings.zsh" "$dest/$version/settings.zsh" ||
+      die "Could not keep your choice. Nothing was updated."
+  fi
+  # Before the switch, open panes must lose the old route and the cleanup list
+  # must not keep details left by an earlier version.
+  local connection="$rules_dir/ai.json" inventory="$rules_dir/ai-owned.json" unheld="" previous=""
+  if [[ -e "$connection" || -e "$inventory" ]]; then
+    [[ -r "$connection" ]] && unheld=$mapfile[$connection]
+    if have_python; then
+      /usr/bin/python3 -I -B "$dest/$version/ai/panhue_ai.py" hold ||
+        { remove_version $version; die "Could not pause an earlier AI connection. Nothing was updated." }
+    elif [[ -e "$connection" && ( ! -r "$connection" ||
+              ( "$unheld" == *'"chatgpt"'* && "$unheld" != *'"notice": '* ) ) ]] ||
+         { [[ -e "$inventory" ]] && listed_chatgpt_needs_pause "$inventory"; }; then
+      remove_version $version
+      die "An earlier ChatGPT sign-in can be paused only with Apple's developer tools. Run xcode-select --install, then retry. Nothing was updated."
+    fi
+  fi
+  [[ -L "$dest/current" ]] && previous=$(/usr/bin/readlink "$dest/current")
+  switch_to $version || abandon $version "$connection" "$unheld" "Could not switch to the new version."
+  # After the switch, so the undo command never meets a program older than itself
+  write_file "$dest/install" "$undo_command" &&
+    { [[ -x "$dest/install" ]] || command chmod 755 "$dest/install" } || {
+    # The new version is deleted only once nothing points to it: undo needs the program there
+    if [[ -n "$previous" ]]; then switch_to "$previous"; else command rm -f "$dest/current"; fi ||
+      die "Could not prepare the undo command or switch back, so the new version stays installed and an earlier AI connection stays paused. Fix the cause, such as a full disk, then run ./install again. To remove Panhue instead, run ./install --uninstall from this download, not the installed command."
+    abandon $version "$connection" "$unheld" "Could not prepare the undo command."
+  }
+  if [[ ! -e "$rules_dir/rules" && ! -L "$rules_dir/rules" ]]; then
+    command cp "$src/rules/private.example.rules" "$rules_dir/rules" || die "Could not create $rules_dir/rules."
+  fi
+
+  if [[ $state == intact ]]; then
+    print -r -- "$zshrc already loads Panhue; it was not changed."
+  else
+    append_block "$zshrc" "$loader" "$dest/added-zshrc" "$seen" "$seen_target"
+    print -r -- "Added Panhue to $zshrc"
+  fi
+  print -r -- "Installed. Open a new Ghostty window to see it."
+  print -r -- "Undo: $dest/install --uninstall"
+  offer_ai
+}
+
+# The Mac's own Python comes with Apple's developer tools; without them, running
+# it only opens a download window
+have_python() { /usr/bin/xcode-select -p >/dev/null 2>&1 && [[ -x /usr/bin/python3 ]] }
+
+listed_chatgpt_needs_pause() {
+  local records provider
+  local -i index=0
+  records=$(/usr/bin/plutil -convert json -o - -- "$1" 2>/dev/null) || return 0
+  [[ "$records" == '['* ]] || return 0
+  while /usr/bin/plutil -type "$index" -- - >/dev/null 2>&1 <<< "$records"; do
+    provider=$(/usr/bin/plutil -extract "$index.provider" raw -expect string -- - 2>/dev/null <<< "$records") || return 0
+    if [[ "$provider" == chatgpt ]] &&
+       ! /usr/bin/plutil -type "$index.notice" -- - >/dev/null 2>&1 <<< "$records"; then
+      return 0
+    fi
+    (( index++ ))
+  done
+  return 1
+}
+
+# Runs the AI title helper from the installed copy
+ai() {
+  local helper="$dest/current/ai/panhue_ai.py"
+  [[ -f "$manifest" && -f "$helper" ]] || die "Install Panhue first: ./install"
+  have_python ||
+    die "AI titles need the Python in Apple's developer tools. Run xcode-select --install, then retry."
+  /usr/bin/python3 -I -B "$helper" "$1"
+}
+
+# Readable without Python, from the download or the installed copy
+privacy() {
+  local file="$src/PRIVACY.md"
+  [[ -f "$file" ]] || file="$dest/current/PRIVACY.md"
+  [[ -f "$file" ]] || die "The privacy notice is missing. Download Panhue again."
+  print -rn -- "$mapfile[$file]"
+}
+
+# The helper asks a person at a terminal, and only points a coding assistant onward
+offer_ai() {
+  if have_python; then
+    print
+    ai offer || true
+  fi
+}
+
+show_titles() {
+  local confirmed=$1 file
+  [[ -f "$manifest" ]] || die "Install Panhue first: ./install"
+  lock
+  require_owned $records
+  # The file edited earlier may no longer be one Ghostty reads
+  if [[ -f "$dest/added-ghostty.target" ]]; then
+    block_state "$(<$dest/added-ghostty.target)" "$dest/added-ghostty" "$title_begin"
+    [[ $REPLY != damaged ]] || die "The Panhue title lines in $(<$dest/added-ghostty.path) were edited. Nothing changed."
+    if [[ $REPLY == intact ]]; then
+      print -r -- "The title setting is already in $(<$dest/added-ghostty.path)"
+      return 0
+    fi
+  fi
+  ghostty_configs
+  file=${reply[-1]:-"$HOME/Library/Application Support/com.mitchellh.ghostty/config.ghostty"}
+  local other
+  for other in $reply; do
+    block_state "$other" "$dest/added-ghostty" "$title_begin"
+    if [[ $REPLY == intact ]]; then
+      print -r -- "The title setting is already in $other"
+      return 0
+    fi
+    [[ $REPLY != damaged ]] || die "The Panhue title lines in $other were edited. Nothing changed."
+  done
+
+  if has_includes; then
+    print -r -- "Nothing changed. Your Ghostty settings load other files with config-file, so Panhue"
+    print -r -- "cannot tell which settings are in effect. To see titles, make the title bar visible"
+    print -r -- "and turn off only the title feature of shell integration, keeping your other features."
+    return 0
+  fi
+  local style features shown seen=""
+  local -a added=()
+  config_snapshot
+  shown=$REPLY
+  local seen_target=${file:A}
+  [[ -f "$file" ]] && seen=$mapfile[$seen_target]
+  ghostty_setting macos-titlebar-style
+  style=${REPLY:-not set}
+  # A line Panhue did not need must not later look like one it left behind
+  [[ "$style" == transparent ]] || added+=("macos-titlebar-style = transparent")
+  ghostty_setting shell-integration-features
+  features=$REPLY
+  case "$features" in
+    false) ;;
+    ''|true) added+=("shell-integration-features = no-title") ;;
+    *) [[ ",$features," == *,no-title,* ]] || added+=("shell-integration-features = $features,no-title") ;;
+  esac
+  if (( ! ${#added} )); then
+    print -r -- "Nothing to add: your Ghostty settings already show Panhue's titles."
+    return 0
+  fi
+  local lines="${(pj:\n:)added}"
+
+  print -r -- "File: $file"
+  print -r -- "Title bar now: $style"
+  print -r -- "Lines to add at the end:"
+  print -r -- "$lines"
+  if (( ! confirmed )); then
+    if [[ ! -t 0 ]]; then
+      print -r -- "Nothing changed. Run again with --yes to add these lines."
+      return 0
+    fi
+    local answer
+    read -r "answer?Add these lines? [y/N] "
+    [[ "$answer" == [yY]* ]] || { print -r -- "Nothing changed."; return 0 }
+  fi
+  config_snapshot
+  [[ "$REPLY" == "$shown" ]] || die "Nothing changed. Your Ghostty settings changed while this waited. Run it again."
+  append_block "$file" "$title_begin"$'\n'"$lines"$'\n'"$title_end"$'\n' "$dest/added-ghostty" "$seen" "$seen_target"
+  print -r -- "Added. Quit and reopen Ghostty to see the title bar."
+}
+
+uninstall() {
+  lock
+  require_owned $records install
+
+  # Check both files before touching either
+  local pair file spelled record first
+  local -a edit=()
+  for pair in zshrc ghostty; do
+    if [[ $pair == zshrc ]]; then
+      record="$dest/added-zshrc" first=$begin spelled="${ZDOTDIR:-$HOME}/.zshrc"
+    else
+      record="$dest/added-ghostty" first=$title_begin spelled=""
+    fi
+    [[ -f "$record.path" ]] && spelled="$(<$record.path)"
+    file=$spelled
+    if [[ -f "$record.target" ]]; then
+      file="$(<$record.target)"
+      [[ "${file:A}" == "$file" ]] ||
+        die "Stopped, nothing changed. $file is now a link to another file. Put the edited file back, then run this again."
+    else
+      # Nothing recorded to edit, as on a retry; this only looks for leftover lines
+      file=${spelled:+${spelled:A}}
+    fi
+    [[ -n "$file" ]] || continue
+    local content=""
+    [[ -f "$file" && -r "$file" ]] && content=$mapfile[$file]
+    block_state "$file" "$record" "$first"
+    if [[ $REPLY == damaged ]]; then
+      print -u2 -r -- "Stopped, nothing changed. The Panhue lines in $file were edited."
+      print -u2 -r -- "Earlier copies are in $backups"
+      explain_damage "$file" "$record" "$first"
+      print -u2 -r -- "Delete the panhue lines and markers yourself, then run this again."
+      exit 1
+    fi
+    if [[ "${spelled:A}" != "${file:A}" ]]; then
+      block_state "$spelled" "$record" "$first"
+      [[ $REPLY == absent ]] ||
+        die "Stopped, nothing changed. $spelled now leads to another file that also has Panhue's lines. Delete them there, then run this again."
+    fi
+    edit+=("$file" "$record" "$first" "$content")
+  done
+  for file record first content in "${(@)edit}"; do remove_block "$file" "$record" "$first" "$content"; done
+
+  # Before the program goes, as only it can sign out and remove a stored credential
+  command rm -f "$HOME/.local/state/panhue/connect.command" 2>/dev/null
+  if [[ -e "$HOME/.config/panhue/ai.json" || -e "$HOME/.config/panhue/ai-owned.json" ||
+        -e "$HOME/.config/panhue/ai-accounts.json" ]]; then
+    ai forget ||
+      die "Panhue no longer loads, but its AI connection could not be removed. Run this again."
+  fi
+
+  # This script goes last and its record is kept, so a retry still works
+  local rel
+  local -a failed=()
+  versions
+  for rel in $reply; do remove_version $rel || failed+=("$dest/$rel"); done
+  if (( ! ${#failed} )); then
+    for rel in $records current; do
+      owned "$rel" || continue
+      command rm -f "$dest/$rel" 2>/dev/null || failed+=("$dest/$rel")
+    done
+  fi
+  if (( ${#failed} )); then
+    print -u2 -r -- "Panhue no longer loads, but these could not be removed. Fix that and run undo again:"
+    print -u2 -rl -- $failed
+    exit 1
+  fi
+  local -i command_is_ours=0
+  owned install && command_is_ours=1
+  command rm -f "$manifest" || die "Panhue no longer loads, but $manifest could not be removed. Fix that and run undo again."
+  if (( command_is_ours )); then
+    command rm -f "$dest/install" || die "Could not remove $dest/install. Fix that and run undo again."
+  fi
+  command rmdir "$dest/versions" "$dest" 2>/dev/null
+  print -r -- "Panhue is removed. Your private rules in $rules_dir, the backups and the"
+  print -r -- "remembered colors in ~/.local/state/panhue and ~/.cache/panhue are kept."
+  print -r -- "Open a new Ghostty window to get the original behavior back."
+}
+
+case "$*" in
+  --check) check ;;
+  '') install "" ;;
+  --take-over-wrappers) install take-over ;;
+  --keep-wrappers) install keep ;;
+  --show-titles) show_titles 0 ;;
+  '--show-titles --yes') show_titles 1 ;;
+  --connect) lock; ai connect ;;
+  # The window --connect opens; the command that opened it may still be ending
+  --connect-window) lock 10; ai window ;;
+  --status) ai status ;;
+  --disconnect) lock; ai disconnect ;;
+  --privacy) privacy ;;
+  --accounts) lock; ai accounts ;;
+  --manage-usage) ai usage ;;
+  --resume) ai resume ;;
+  --uninstall) uninstall ;;
+  --help|-h) usage ;;
+  *) usage; exit 1 ;;
+esac

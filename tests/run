@@ -1,0 +1,3332 @@
+#!/usr/bin/env python3
+"""Panhue end-to-end checks: a real interactive zsh in a pseudo-terminal, a
+scratch home, Ghostty's own shell integration and bundled themes, no network."""
+
+import base64
+import contextlib
+import fcntl
+import getpass
+import hashlib
+import http.client
+import http.server
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import pty
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import warnings
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from unittest import mock
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+RESOURCES = pathlib.Path("/Applications/Ghostty.app/Contents/Resources/ghostty")
+THEMES = RESOURCES / "themes"
+GHOSTTY = pathlib.Path("/Applications/Ghostty.app/Contents/MacOS/ghostty")
+# The person's own highlighter, which Panhue colors but never installs
+HIGHLIGHTER = pathlib.Path(os.environ.get("PANHUE_TEST_HIGHLIGHTER",
+                           "/opt/homebrew/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh"))
+READY = b"@@READY@@ "
+LOADER = f'source "{REPO}/core/panhue.zsh"\n'
+# Stand-ins for commands that would reach a network, an account or a password prompt,
+# or wait. They exist before a shell starts, which remembers where each command was.
+STUBS = ("ssh", "gcloud", "claude", "git", "kubectl", "pnpm", "sudo", "caffeinate")
+
+
+def background(theme):
+    for line in (THEMES / theme).read_text().splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() == "background":
+            return "#" + value.strip().strip('"').lstrip("#").lower()
+    raise AssertionError(f"{theme} has no background")
+
+
+def luminance(color):
+    def linear(part):
+        c = int(part, 16) / 255
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+
+    r, g, b = (linear(color[i:i + 2]) for i in (1, 3, 5))
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+RESERVED = {background(n) for n in ("Toy Chest", "Gruvbox Dark", "Rose Pine Dawn")}
+
+
+def backgrounds(output):
+    return [c.lower() for c in re.findall(r"\x1b\]11;(#[0-9A-Fa-f]{6})\x07", output)]
+
+
+def titles(output):
+    return re.findall(r"\x1b\]2;(.*?)\x07", output, re.S)
+
+
+def title_text(output):
+    """The last title written, without the start time in front."""
+    return titles(output)[-1].split(" · ", 1)[1]
+
+
+def palette(output):
+    """The last complete theme written, to tell themes with one background apart."""
+    return re.findall(r"\x1b\]21;([0-9]+=[^\x07]*|cursor=[^\x07]*|foreground=[^\x07]*)\x07", output)[-1]
+
+
+class Shell:
+    def __init__(self, home, cwd=None, env=None):
+        environment = {
+            "HOME": str(home),
+            "PATH": f"{home}/bin:/usr/bin:/bin",
+            "TERM": "xterm-256color",
+            "LANG": "en_US.UTF-8",
+            "TERM_PROGRAM": "ghostty",
+            "TERM_PROGRAM_VERSION": "1.4.0",
+            "GHOSTTY_RESOURCES_DIR": str(RESOURCES),
+            "GHOSTTY_SHELL_FEATURES": "cursor:blink,path,title",
+            # How Ghostty injects its integration into zsh
+            "ZDOTDIR": str(RESOURCES / "shell-integration/zsh"),
+            "GHOSTTY_ZSH_ZDOTDIR": str(home),
+            **(env or {}),
+        }
+        # Before the fork: zsh remembers where it found a command, so a late stand-in
+        # leaves the real one to run, asking for a password or keeping the Mac awake
+        for name in ("sudo", "caffeinate"):
+            found = shutil.which(name, path=environment["PATH"])
+            if found != f"{home}/bin/{name}":
+                raise AssertionError(f"no stand-in for {name}, a shell would run {found}")
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.chdir(cwd or home)
+            os.execve("/bin/zsh", ["zsh", "-i"], environment)
+        self.start = self.read_until(READY)
+
+    def read_until(self, marker, timeout=20):
+        data = b""
+        deadline = time.monotonic() + timeout
+        while marker not in data:
+            ready, _, _ = select.select([self.fd], [], [], max(0, deadline - time.monotonic()))
+            if not ready:
+                raise AssertionError(f"timed out waiting for {marker!r}: {data[-600:]!r}")
+            data += os.read(self.fd, 65536)
+        return data.decode("utf-8", "replace")
+
+    def run(self, command):
+        os.write(self.fd, command.encode() + b"\r")
+        return self.read_until(READY)
+
+    def close(self):
+        os.kill(self.pid, signal.SIGKILL)
+        os.close(self.fd)
+        os.waitpid(self.pid, 0)
+
+
+class Scratch(unittest.TestCase):
+    def setUp(self):
+        self.home = pathlib.Path(tempfile.mkdtemp(prefix="panhue-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
+        (self.home / "bin").mkdir()
+        for name in STUBS:
+            self.stub(name, "exit 0")
+
+    def stub(self, name, body):
+        path = self.home / "bin" / name
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+
+    def zshrc(self, text):
+        (self.home / ".zshrc").write_text(f'export PATH="$HOME/bin:/usr/bin:/bin"\nPROMPT="@@READY@@ "\n{text}')
+
+    def git(self, *args, cwd=None):
+        # Scratch repositories never see the operator's Git config, templates, hooks or signing key
+        env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1",
+               "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TEMPLATE_DIR": ""}
+        command = ["/usr/bin/git", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+                   "-c", "user.name=t", "-c", "user.email=t@example.com", *args]
+        return subprocess.run(command, cwd=cwd or self.home, env=env, check=True,
+                              capture_output=True, text=True).stdout
+
+    def project(self, name):
+        root = self.home / name
+        self.git("init", "-q", str(root))
+        return root
+
+    def shell(self, **kwargs):
+        shell = Shell(self.home, **kwargs)
+        self.addCleanup(shell.close)
+        return shell
+
+
+class ProjectColor(Scratch):
+    """Requirement: one theme per Git checkout; color shows where you are."""
+
+    def setUp(self):
+        super().setUp()
+        self.zshrc(LOADER)
+
+    def test_checkout_keeps_its_theme_and_another_project_changes_it(self):
+        docs, web = self.project("docs"), self.project("web")
+        (docs / "deep/er").mkdir(parents=True)
+        (self.home / "plain").mkdir()
+        first = self.shell(cwd=docs)
+        theme = palette(first.start)
+        second = self.shell()
+        self.assertEqual(palette(second.run(f"cd {docs}/deep/er")), theme)
+        moved = second.run(f"cd {web}")
+        self.assertNotEqual(palette(moved), theme)
+        # Leaving Git writes no new color, so the last project's stays on screen
+        outside = second.run(f"cd {self.home}/plain")
+        self.assertEqual(set(backgrounds(outside)) - {backgrounds(moved)[-1]}, set())
+        self.assertEqual(palette(second.run(f"cd {docs}")), theme)
+
+    def test_worktree_is_its_own_checkout(self):
+        docs = self.project("docs")
+        self.git("commit", "-q", "--allow-empty", "-m", "first", cwd=docs)
+        self.git("worktree", "add", "-q", str(self.home / "docs-fix"), "-b", "fix", cwd=docs)
+        theme = palette(self.shell(cwd=docs).start)
+        self.assertNotEqual(palette(self.shell(cwd=self.home / "docs-fix").start), theme)
+
+    def test_new_shells_outside_git_get_varied_dark_themes(self):
+        seen = [backgrounds(self.shell().start)[-1] for _ in range(6)]
+        self.assertFalse(RESERVED & set(seen))
+        self.assertTrue(all(luminance(c) <= 0.06 for c in seen), seen)
+        self.assertGreaterEqual(len(set(seen)), 3, seen)
+
+    def test_twelve_projects_get_twelve_themes_and_survive_a_damaged_record(self):
+        roots = [self.project(f"p{i}") for i in range(12)]
+        themes = [palette(self.shell(cwd=r).start) for r in roots]
+        self.assertEqual(len(set(themes)), 12)
+        record = self.home / ".local/state/panhue/projects"
+        lines = record.read_text().splitlines()
+        lines[0] = lines[0].split("\t")[0] + "\tNo Such Theme"
+        record.write_text("\n".join(["garbage", *lines]) + "\n")
+        self.assertNotIn(backgrounds(self.shell(cwd=roots[0]).start)[-1], RESERVED)
+        self.assertEqual(palette(self.shell(cwd=roots[5]).start), themes[5])
+        self.assertNotIn("garbage", record.read_text())
+
+    def test_panes_opening_together_all_record_their_project(self):
+        roots = [self.project(f"p{i}") for i in range(6)]
+        pending = []
+        for root in roots:
+            environment = {"HOME": str(self.home), "TERM_PROGRAM": "ghostty", "TERM": "xterm-256color",
+                           "GHOSTTY_RESOURCES_DIR": str(RESOURCES), "PATH": "/usr/bin:/bin"}
+            pid, fd = pty.fork()
+            if pid == 0:
+                os.chdir(root)
+                os.execve("/bin/zsh", ["zsh", "-f", "-i", "-c", LOADER], environment)
+            pending.append((pid, fd))
+        for pid, fd in pending:
+            try:
+                while os.read(fd, 65536):
+                    pass
+            except OSError:
+                pass
+            os.waitpid(pid, 0)
+            os.close(fd)
+        lines = (self.home / ".local/state/panhue/projects").read_text().splitlines()
+        self.assertEqual(len(lines), 6, lines)
+
+
+class Themes(Scratch):
+    """Requirement: color from the bundled themes; a role color always ends with the command."""
+
+    def setUp(self):
+        super().setUp()
+        self.zshrc(LOADER)
+        self.docs = self.project("docs")
+        self.resources = self.home / "resources"
+        shutil.copytree(THEMES, self.resources / "themes")
+
+    def scratch_shell(self):
+        return self.shell(cwd=self.docs, env={"GHOSTTY_RESOURCES_DIR": str(self.resources)})
+
+    def test_a_theme_removed_after_the_scan_is_replaced(self):
+        self.scratch_shell()
+        record = self.home / ".local/state/panhue/projects"
+        gone = record.read_text().strip().split("\t")[1]
+        (self.resources / "themes" / gone).unlink()
+        self.assertEqual(len(backgrounds(self.scratch_shell().start)), 1)
+        self.assertNotIn(gone, record.read_text())
+
+    def test_role_color_ends_even_without_a_project_theme(self):
+        for theme in (self.resources / "themes").iterdir():
+            if theme.name not in ("Toy Chest", "Gruvbox Dark", "Rose Pine Dawn"):
+                theme.unlink()
+        output = self.scratch_shell().run("claude")
+        self.assertEqual(backgrounds(output), [background("Rose Pine Dawn")])
+        self.assertGreater(output.rfind("\x1b]111\x07"), output.rfind("\x1b]11;#"))
+
+    def test_private_theme_cannot_replace_a_bundled_role_color(self):
+        own = self.home / ".config/ghostty/themes"
+        own.mkdir(parents=True)
+        (own / "Rose Pine Dawn").write_text("background = #ffffff\nforeground = #eeeeee\n")
+        self.assertEqual(backgrounds(self.shell(cwd=self.docs).run("claude"))[0], background("Rose Pine Dawn"))
+
+    def test_a_missing_role_theme_keeps_the_pane_and_ignores_a_private_one(self):
+        own = self.home / ".config/ghostty/themes"
+        own.mkdir(parents=True)
+        (own / "Rose Pine Dawn").write_text("background = #ffffff\nforeground = #eeeeee\n")
+        (self.resources / "themes/Rose Pine Dawn").unlink()
+        pane = self.scratch_shell()
+        self.assertEqual(set(backgrounds(pane.run("claude"))), {backgrounds(pane.start)[-1]})
+
+    def test_an_unknown_theme_name_changes_nothing(self):
+        pane = self.shell(cwd=self.docs)
+        for command in ("wtheme No Such Theme", "wpin No Such Theme"):
+            with self.subTest(command):
+                output = pane.run(command)
+                self.assertIn('No theme called "No Such Theme"', output)
+                self.assertEqual(set(backgrounds(output)), {backgrounds(pane.start)[-1]})
+
+
+class Roles(Scratch):
+    """Requirement: remote, serving and Claude Code panes must look different."""
+
+    def setUp(self):
+        super().setUp()
+        (self.home / ".config/panhue").mkdir(parents=True)
+        (self.home / ".config/panhue/rules").write_text("remote ssh Lab\n")
+        self.zshrc('alias lab="ssh -t lab \'cd /srv && exec bash -l\'"\n' + LOADER)
+        self.docs = self.project("docs")
+        self.pane = self.shell(cwd=self.docs)
+        self.base = backgrounds(self.pane.start)[-1]
+
+    def assert_role(self, command, theme):
+        seen = backgrounds(self.pane.run(command))
+        self.assertEqual(seen, [background(theme), self.base], command)
+
+    def test_each_role_colors_the_pane_and_then_restores_it(self):
+        for command, theme in (
+            ("ssh lab", "Toy Chest"),
+            ("ssh -p 2222 admin@lab uptime", "Toy Chest"),
+            ("lab", "Toy Chest"),
+            ("ssh -NL 8080:localhost:80 anyhost", "Gruvbox Dark"),
+            ("env -u HTTPS_PROXY gcloud compute start-iap-tunnel vm 22", "Gruvbox Dark"),
+            ("gcloud --project demo compute start-iap-tunnel vm 22", "Gruvbox Dark"),
+            ("kubectl port-forward svc/api 8080:80", "Gruvbox Dark"),
+            ("cd . && PORT=3000 pnpm dev", "Gruvbox Dark"),
+            ("claude", "Rose Pine Dawn"),
+            ("command claude --resume", "Rose Pine Dawn"),
+        ):
+            with self.subTest(command):
+                self.assert_role(command, theme)
+
+    def test_a_line_colors_only_when_the_role_job_is_clearly_what_runs(self):
+        """The person's choice: keep the normal color when it is unclear what's running."""
+        for command in ("sleep 0 && pnpm dev", "pnpm dev; sleep 0", "claude && echo done", "false || claude",
+                        "cd . || claude", "if true; then claude; fi", "x=$(echo) && claude",
+                        "claude; ssh lab", "(pnpm dev) &", "{ claude; } &", 'pnpm dev "$(sleep 0)"',
+                        "PORT=$(echo 1) pnpm dev", "claude `echo x`", "pnpm dev =(echo x)",
+                        "caffeinate -t 60 && pnpm dev", "sudo -v; claude"):
+            with self.subTest(command):
+                output = self.pane.run(command)
+                self.assertEqual(set(backgrounds(output)) - {self.base}, set())
+                self.assertFalse([t for t in titles(output) if "SERVING" in t or "AGENT" in t])
+        for command, theme in (("export A=1; pnpm dev", "Gruvbox Dark"), ("(cd . && claude)", "Rose Pine Dawn"),
+                               ("pnpm dev 2>&1 | cat", "Gruvbox Dark"), ("sleep 0 & claude", "Rose Pine Dawn"),
+                               ("claude; clear", "Rose Pine Dawn"), ("ssh lab 'echo $(date)'", "Toy Chest"),
+                               ("PORT=1 && pnpm dev", "Gruvbox Dark"), ("caffeinate -i pnpm dev", "Gruvbox Dark")):
+            with self.subTest(command):
+                self.assert_role(command, theme)
+        # The label belongs to the job that gave the color, not to a background one
+        for command in ("claude; pnpm dev &", "pnpm dev & claude"):
+            with self.subTest(command):
+                output = self.pane.run(command)
+                self.assertEqual(backgrounds(output)[0], background("Rose Pine Dawn"))
+                self.assertTrue(titles(output)[-1].endswith("last: AGENT · claude"), titles(output))
+
+    def test_text_that_only_mentions_a_command_changes_nothing(self):
+        (self.docs / "claude.md").write_text("notes\n")
+        for command in ("cat claude.md", "echo ssh lab", "ssh elsewhere", "pnpm build", "command -v claude"):
+            with self.subTest(command):
+                self.assertEqual(set(backgrounds(self.pane.run(command))), {self.base})
+
+    def test_rule_words_must_be_separate_command_words(self):
+        rules = self.home / ".config/panhue/rules"
+        rules.write_text("serving make deploy\n")
+        self.stub("make", "exit 0")
+        pane = self.shell(cwd=self.docs)
+        for command in ('gcloud "compute start-iap-tunnel" vm', "make --directory=x deploy"):
+            with self.subTest(command):
+                self.assertEqual(set(backgrounds(pane.run(command))), {self.base_of(pane)})
+        for command in ("kubectl --context=x port-forward svc/a 1:1", "kubectl -n x port-forward svc/a 1:1"):
+            with self.subTest(command):
+                self.assertEqual(backgrounds(pane.run(command))[0], background("Gruvbox Dark"))
+
+    def base_of(self, pane):
+        return backgrounds(pane.start)[-1]
+
+    def test_pin_returns_after_a_role_and_holds_across_projects(self):
+        other = self.project("web")
+        pinned = background("Dracula")
+        self.assertEqual(backgrounds(self.pane.run("wpin Dracula"))[-1], pinned)
+        self.assertEqual(backgrounds(self.pane.run("claude")), [background("Rose Pine Dawn"), pinned])
+        self.assertEqual(set(backgrounds(self.pane.run(f"cd {other}"))), {pinned})
+        self.assertNotEqual(backgrounds(self.pane.run("wunpin"))[-1], pinned)
+
+    def test_pausing_a_server_restores_the_project_theme(self):
+        self.stub("pnpm", 'echo SERVER-UP; exec sleep 30')
+        os.write(self.pane.fd, b"pnpm dev\r")
+        running = self.pane.read_until(b"SERVER-UP")
+        self.assertEqual(backgrounds(running), [background("Gruvbox Dark")])
+        os.write(self.pane.fd, b"\x1a")
+        self.assertEqual(backgrounds(self.pane.read_until(READY)), [self.base])
+        self.pane.run("kill %1")
+
+
+class SyntaxColors(Scratch):
+    """Requirement: opt-in typed-syntax colors that follow the pane's theme, readable,
+    leaving the person's own styles alone when off."""
+
+    OWN = "command=fg=#111111 comment=fg=#222222 option= suggest=fg=#333333"
+    KEYS = "command single-hyphen-option double-quoted-argument comment unknown-token".split()
+
+    def setUp(self):
+        super().setUp()
+        self.docs = self.project("docs")
+
+    def rc(self, profile="", plugin=True):
+        if plugin and not HIGHLIGHTER.is_file():
+            self.skipTest("zsh-syntax-highlighting is not installed")
+        config = self.home / ".config/panhue/config.zsh"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(f"PANHUE_SYNTAX_COLORS={profile}\n" if profile else "")
+        own = (f'setopt interactive_comments\nsource "{HIGHLIGHTER}"\n'
+               "ZSH_HIGHLIGHT_STYLES[command]='fg=#111111'\n"
+               "ZSH_HIGHLIGHT_STYLES[comment]='fg=#222222'\n") if plugin else ""
+        own += "ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE='fg=#333333'\n"
+        self.zshrc("if (( ! ${+OWN_SET} )); then\nOWN_SET=1\n" + own + "fi\n" + LOADER +
+                   'own() { print -r -- "OWN command=$ZSH_HIGHLIGHT_STYLES[command] comment=$ZSH_HIGHLIGHT_STYLES[comment]'
+                   ' option=$ZSH_HIGHLIGHT_STYLES[single-hyphen-option] suggest=$ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE" }\n'
+                   'seen() { print -r -- "SEEN ' + "|".join(f"$ZSH_HIGHLIGHT_STYLES[{k}]" for k in self.KEYS) +
+                   ' END" }\nautoload -Uz add-zsh-hook\nadd-zsh-hook preexec seen\n')
+
+    def styles(self, output):
+        return re.findall(r"SEEN (.*?) END", output)[-1].split("|")
+
+    def test_off_keeps_the_persons_own_styles(self):
+        self.rc()
+        pane = self.shell(cwd=self.docs)
+        pane.run("claude")
+        pane.run(f"cd {self.project('web')}")
+        self.assertIn("OWN " + self.OWN.replace("option=", "option=none"), pane.run("own"))
+
+    def test_styles_follow_a_pin_and_a_role_then_return(self):
+        self.rc("distinct")
+        pane = self.shell(cwd=self.docs)
+        # Slots from the approved plan; hex where the theme's own color is under 4.5:1
+        pane.run("wpin Gruvbox Dark")
+        gruvbox = self.styles(pane.run("true"))
+        self.assertEqual(gruvbox[:3], ["fg=14", "fg=11", "fg=10"])
+        self.assertRegex(gruvbox[3], r"^fg=#[0-9a-f]{6}$")
+        self.assertRegex(gruvbox[4], r"^fg=#[0-9a-f]{6},bold$")
+        claude = self.styles(pane.run("claude"))
+        self.assertEqual(claude[2:4], ["fg=2", "fg=7"])
+        self.assertEqual(self.styles(pane.run("true")), gruvbox)
+
+    def test_quiet_colors_only_commands_and_unknown_words(self):
+        self.rc("quiet")
+        pane = self.shell(cwd=self.docs)
+        pane.run("wpin TokyoNight Night")
+        self.assertEqual(self.styles(pane.run("true")), ["fg=6", "none", "none", "none", "fg=1,bold"])
+
+    def test_the_typed_line_is_painted_in_the_themes_colors(self):
+        self.rc("distinct")
+        pane = self.shell(cwd=self.docs)
+        pane.run("wpin TokyoNight Storm")
+        os.write(pane.fd, b'true -n "a b"; nosuchcmd # c')
+        pane.read_until(b"\x1b[37mc\x1b[39m")
+        os.write(pane.fd, b"\x0c")  # one complete redraw of the finished line
+        line = pane.read_until(b"# c\x1b[39m").split("\x1b]133;B\x07")[-1]
+        # Storm's slots 6, 3, 5, 7 and 1, the first readable ones in the approved order
+        for code, token in (("36", "true"), ("33", "-n"), ("35", '"a b"'), ("37", "# c")):
+            self.assertIn(f"\x1b[{code}m{token}\x1b[39m", line)
+        self.assertIn("\x1b[1m\x1b[31mnosuchcmd\x1b[0m", line)
+
+    def test_removing_the_line_and_reloading_returns_the_own_styles(self):
+        self.rc("distinct")
+        pane = self.shell(cwd=self.docs)
+        pane.run("true")
+        (self.home / ".config/panhue/config.zsh").write_text("")
+        pane.run("source ~/.zshrc")
+        self.assertIn("OWN " + self.OWN.replace("option=", "option=none"), pane.run("own"))
+
+    def test_a_wrapper_added_before_a_reload_turns_it_all_off(self):
+        self.rc("distinct")
+        pane = self.shell(cwd=self.docs)
+        rc = self.home / ".zshrc"
+        rc.write_text(rc.read_text().replace(LOADER, "ghostty_apply_theme() { : }\n" + LOADER))
+        self.assertIn("Panhue is off", pane.run("source ~/.zshrc"))
+        pane.run("wtheme Gruvbox Dark")
+        self.assertIn("OWN " + self.OWN.replace("option=", "option=none"), pane.run("own"))
+
+    def private_theme(self):
+        own = self.home / ".config/ghostty/themes"
+        own.mkdir(parents=True)
+        (own / "Mine").write_text("background = #000000\n")
+
+    def test_styles_are_written_only_when_the_theme_changes(self):
+        self.private_theme()
+        self.rc("distinct")
+        pane = self.shell(cwd=self.docs)
+        pane.run("wpin Gruvbox Dark")
+        pane.run("ZSH_HIGHLIGHT_STYLES[command]=underline")
+        # An ordinary command, and pinning the same theme again, change no theme
+        pane.run("wpin Gruvbox Dark")
+        self.assertEqual(self.styles(pane.run("true"))[0], "underline")
+        pane.run("wpin TokyoNight Storm")
+        self.assertEqual(self.styles(pane.run("true"))[0], "fg=6")
+        # The newer style the theme change replaced is the one given back
+        pane.run("wpin Mine")
+        self.assertEqual(self.styles(pane.run("true"))[0], "underline")
+
+    def test_a_private_theme_keeps_the_persons_styles(self):
+        self.private_theme()
+        resources = self.home / "resources"
+        shutil.copytree(THEMES, resources / "themes")
+        self.rc("distinct")
+        pane = self.shell(cwd=self.docs, env={"GHOSTTY_RESOURCES_DIR": str(resources)})
+        self.assertIn("\x1b]11;#000000\x07", pane.run("wpin Mine"))
+        self.assertEqual(self.styles(pane.run("true"))[0], "fg=#111111")
+        # A bundled file of that name arriving later does not vouch for the cached colors
+        (resources / "themes/Mine").write_text("background = #000000\n")
+        pane.run("wpin Mine")
+        self.assertEqual(self.styles(pane.run("true"))[0], "fg=#111111")
+
+    def test_an_emptied_highlighter_list_is_reported_and_left_alone(self):
+        self.rc("distinct")
+        rc = self.home / ".zshrc"
+        rc.write_text(rc.read_text().replace(LOADER, "ZSH_HIGHLIGHT_HIGHLIGHTERS=()\n" + LOADER))
+        pane = self.shell(cwd=self.docs)
+        self.assertIn("with its main highlighter", pane.start)
+        self.assertIn("OWN " + self.OWN.replace("option=", "option=none"), pane.run("own"))
+
+    def test_without_the_highlighter_it_says_so_and_colors_the_pane(self):
+        self.rc("distinct", plugin=False)
+        pane = self.shell(cwd=self.docs)
+        self.assertIn("load zsh-syntax-highlighting", pane.start)
+        self.assertTrue(backgrounds(pane.start))
+        self.assertIn("OWN command= comment= option= suggest=fg=#333333", pane.run("own"))
+
+    def test_every_bundled_theme_gets_readable_styles(self):
+        script = (f'source "{REPO}/core/themes.zsh"\n'
+                  'for _panhue_syntax_profile in distinct quiet; do for f in $1/*(.); do\n'
+                  '  _panhue_load_theme ${f:t} || continue; _panhue_syntax_styles ${f:t}\n'
+                  '  print -r -- "${f:t}|${(j:|:)reply}"; done; done\n')
+        output = subprocess.run(["/bin/zsh", "-f", "-c", script, "-", str(THEMES)], check=True, capture_output=True,
+                                text=True, env={"HOME": str(self.home), "GHOSTTY_RESOURCES_DIR": str(RESOURCES)}).stdout
+
+        def contrast(a, b):
+            high, low = sorted((luminance(a), luminance(b)), reverse=True)
+            return (high + 0.05) / (low + 0.05)
+
+        rows = output.splitlines()
+        self.assertEqual(len(rows), 2 * len(list(THEMES.iterdir())))
+        unreadable = []
+        for row in rows:
+            name, *styles = row.split("|")
+            values = {}
+            for line in (THEMES / name).read_text().splitlines():
+                key, _, value = line.partition("=")
+                key, value = key.strip(), value.strip().strip('"')
+                if key == "palette":
+                    key, _, value = value.partition("=")
+                values[key] = "#" + value.lstrip("#").lower()
+            for style in styles:
+                color = style.split(",")[0].removeprefix("fg=")
+                if color in ("none", "bold"):
+                    color = values["foreground"]
+                elif not color.startswith("#"):
+                    color = values[color]
+                if contrast(color, values["background"]) < 4.5:
+                    unreadable.append((name, style))
+        self.assertEqual(unreadable, [])
+
+
+class Titles(Scratch):
+    """Requirement: start date plus recent command; never show arguments."""
+
+    def setUp(self):
+        super().setUp()
+        (self.home / ".config/panhue").mkdir(parents=True)
+        (self.home / ".config/panhue/rules").write_text("remote ssh lab\n")
+        self.zshrc(LOADER)
+        self.docs = self.project("docs")
+        self.pane = self.shell(cwd=self.docs)
+
+    def test_title_keeps_the_start_time_and_last_action(self):
+        start = titles(self.pane.start)[-1]
+        self.assertRegex(start, r"^\w{3} \w{3} \d{1,2} \d{1,2}:\d\d [AP]M · docs$")
+        self.assertEqual(title_text(self.pane.run("git status")), "docs · git status")
+        self.assertEqual(title_text(self.pane.run("clear")), "docs · git status")
+        self.assertEqual(title_text(self.pane.run("cd ~")), "~ · git status")
+        served = self.pane.run("pnpm dev")
+        self.assertEqual([t.split(" · ", 1)[1] for t in titles(served)],
+                         ["~ · SERVING · pnpm dev", "~ · last: SERVING · pnpm dev"])
+        self.assertEqual(titles(served)[-1].split(" · ")[0], start.split(" · ")[0])
+        self.pane.run("wname Budget review")
+        self.assertEqual(title_text(self.pane.run("git push")), "Budget review · git push")
+
+    def test_arguments_and_pasted_secrets_never_reach_a_title(self):
+        for command, shown in (
+            ("git push https://me:hunter2@example.com/x.git", "docs · git push"),
+            ("TOKEN=hunter2 pnpm build --token hunter2", "docs · pnpm build"),
+            ("echo hunter2", "docs · echo"),
+            ("hunter2", "docs · command"),
+            ('claude "hunter2"', "docs · last: AGENT · claude"),
+            ("ssh root:hunter2@lab", "docs · last: REMOTE · ssh"),
+            ("git hunter2", "docs · git"),
+            ("git checkout status", "docs · git checkout"),
+            ("pnpm build test", "docs · pnpm build"),
+        ):
+            with self.subTest(command):
+                output = self.pane.run(command)
+                self.assertEqual(title_text(output), shown)
+                self.assertFalse([t for t in titles(output) if "hunter2" in t])
+
+    def test_a_pane_name_cannot_inject_terminal_codes(self):
+        output = self.pane.run("wname $'a\\e]0;owned\\ab'")
+        self.assertNotIn("\x1b]0;owned", titles(output)[-1])
+        self.assertIn("owned", titles(output)[-1])
+
+    def test_a_folder_name_cannot_inject_terminal_codes(self):
+        (self.docs / "a\x1b]0;owned\x07b").mkdir()
+        output = self.pane.run("wname; cd a*b")
+        self.assertIn("owned", titles(output)[-1])
+        self.assertNotIn("\x1b", titles(output)[-1])
+
+
+class Loading(Scratch):
+    """Requirement: other terminals untouched and one set of hooks."""
+
+    def test_nothing_happens_outside_ghostty(self):
+        self.zshrc(LOADER)
+        # Another terminal, one that only inherited Ghostty's variables, tmux and screen
+        for env in ({"TERM_PROGRAM": "vscode"}, {"TERM_PROGRAM": ""}, {"TMUX": "/tmp/t,1,0"}, {"STY": "1.pts"}):
+            with self.subTest(env):
+                shell = self.shell(env={"GHOSTTY_SHELL_FEATURES": "", "ZDOTDIR": str(self.home), **env})
+                output = shell.start + shell.run("print hooks=${(M)precmd_functions:#_panhue*}.")
+                self.assertEqual(backgrounds(output) + titles(output), [])
+                self.assertIn("hooks=.", output)
+
+    def test_loading_into_a_running_ghostty_shell_stays_off(self):
+        self.zshrc("")
+        pane = self.shell()
+        output = pane.run(f"source '{REPO}/core/panhue.zsh'")
+        self.assertIn("Open a new window", output)
+        later = pane.run("claude")
+        self.assertEqual(backgrounds(output + later), [])
+        self.assertFalse([t for t in titles(later) if "AGENT" in t])
+
+    def test_sourcing_again_keeps_the_pane_and_adds_no_hooks(self):
+        self.zshrc(LOADER)
+        pane = self.shell()
+        pane.run("wname Mine")
+        pinned = background("Dracula")
+        pane.run("wpin Dracula")
+        again = pane.run("source ~/.zshrc")
+        self.assertEqual(backgrounds(again)[-1], pinned)
+        self.assertEqual(titles(again)[-1].split(" · ")[:2], [titles(pane.start)[-1].split(" · ")[0], "Mine"])
+        hooks = pane.run("print count=${#${(M)precmd_functions:#_panhue*}},${#${(M)preexec_functions:#_panhue*}}")
+        self.assertIn("count=1,1", hooks)
+
+
+# The shape of hand-written wrappers that color and title panes themselves
+WRAPPERS = '''_ghostty_title() { printf '\\e]2;%s\\a' "$1" }
+ghostty_apply_theme() { printf '\\e]11;#123456\\a' }
+ghostty_reset_theme() { printf '\\e]11;#654321\\a' }
+gcloud() {
+  ghostty_apply_theme x
+  _ghostty_title "RUNNING: gcloud $*"
+  env -u HTTPS_PROXY gcloud "$@"
+  ghostty_reset_theme
+}
+'''
+
+
+class Install(Scratch):
+    """Requirement: download and install, with a backup and an undo."""
+
+    ORIGINAL = 'export PATH="$HOME/bin:/usr/bin:/bin"\nPROMPT="@@READY@@ "\nexport SECRET=hunter2\n'
+
+    def setUp(self):
+        super().setUp()
+        self.download = self.home / "Downloads/panhue"
+        # What a person gets: a ZIP of the tracked files, unpacked into an empty folder
+        archive = self.home / "panhue.zip"
+        with zipfile.ZipFile(archive, "w") as bundle:
+            for name in self.git("ls-files", "-z", cwd=REPO).split("\0"):
+                if name:
+                    bundle.write(REPO / name, name)
+        self.download.mkdir(parents=True)
+        subprocess.run(["/usr/bin/unzip", "-q", str(archive), "-d", str(self.download)], check=True)
+        self.rc = self.home / ".zshrc"
+        self.rc.write_text(self.ORIGINAL)
+        self.installed = self.home / ".local/share/panhue/install"
+        self.ghostty = self.home / "Library/Application Support/com.mitchellh.ghostty/config.ghostty"
+
+    def loaded_folder(self):
+        """The program folder the startup file loads from."""
+        line = re.search(r'-r "\$HOME/(.*?)/core/panhue\.zsh"', self.rc.read_text())
+        return self.home / line[1]
+
+    def install(self, *args, script=None, code=0, env=None):
+        result = subprocess.run([str(script or self.download / "install"), *args], capture_output=True, text=True,
+                                env={"HOME": str(self.home), "PATH": "/usr/bin:/bin", **(env or {})},
+                                stdin=subprocess.DEVNULL)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def snapshot(self):
+        # The lock file is held only while a run lasts and stays with the backups
+        return {str(p.relative_to(self.home)): p.read_bytes() for p in self.home.rglob("*")
+                if p.is_file() and p != self.home / ".local/share/panhue-backups/lock"}
+
+    def test_check_changes_nothing_and_prints_no_config_contents(self):
+        before = self.snapshot()
+        self.assertNotIn("hunter2", self.install("--check"))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_install_twice_then_undo_restores_the_startup_file(self):
+        for original in (self.ORIGINAL, "PROMPT=x"):
+            with self.subTest(original):
+                self.rc.write_text(original)
+                self.install()
+                once = self.rc.read_text()
+                self.install()
+                self.assertEqual(self.rc.read_text(), once)
+                self.assertEqual(once.count("# >>> panhue >>>"), 1)
+                self.assertIn(original, [p.read_text() for p in
+                                         (self.home / ".local/share/panhue-backups").rglob(".zshrc")])
+                self.install("--uninstall", script=self.installed)
+                self.assertEqual(self.rc.read_text(), original)
+                self.assertFalse((self.home / ".local/share/panhue").exists())
+                self.assertTrue((self.home / ".config/panhue/rules").exists())
+
+    def test_update_and_undo_give_back_the_persons_syntax_colors(self):
+        if not HIGHLIGHTER.is_file():
+            self.skipTest("zsh-syntax-highlighting is not installed")
+        original = (self.ORIGINAL + f'source "{HIGHLIGHTER}"\n' + "ZSH_HIGHLIGHT_STYLES[command]='fg=#111111'\n"
+                    'own() { print -r -- "OWN $ZSH_HIGHLIGHT_STYLES[command]" }\n')
+        self.rc.write_text(original)
+        config = self.home / ".config/panhue/config.zsh"
+        config.parent.mkdir(parents=True)
+        config.write_text("PANHUE_SYNTAX_COLORS=distinct\n")
+        self.install()
+        self.install()
+        pane = self.shell()
+        pane.run("wpin TokyoNight Storm")
+        self.assertIn("OWN fg=6", pane.run("own"))
+        self.install("--uninstall", script=self.installed)
+        self.assertEqual(self.rc.read_text(), original)
+        self.assertIn("OWN fg=#111111", self.shell().run("own"))
+
+    def test_installed_copy_works_without_the_download(self):
+        self.install()
+        shutil.rmtree(self.download)
+        pane = self.shell()
+        self.assertEqual(len(backgrounds(pane.start)), 1)
+        self.assertEqual(backgrounds(pane.run("claude"))[0], background("Rose Pine Dawn"))
+
+    def test_undo_keeps_later_edits_and_a_symlinked_startup_file(self):
+        real = self.home / "dotfiles/zshrc"
+        real.parent.mkdir()
+        self.rc.rename(real)
+        self.rc.symlink_to(real)
+        self.install()
+        with real.open("a") as handle:
+            handle.write("export LATER=1\n")
+        self.install("--uninstall", script=self.installed)
+        self.assertTrue(self.rc.is_symlink())
+        self.assertEqual(real.read_text(), self.ORIGINAL + "export LATER=1\n")
+
+    def test_undo_stops_when_the_marked_lines_were_edited(self):
+        self.install()
+        script = self.installed
+        self.rc.write_text(self.rc.read_text().replace("[[ -r", "[[ -f"))
+        before = self.snapshot()
+        self.assertIn("were edited", self.install("--uninstall", script=script, code=1))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_startup_file_that_cannot_be_replaced_is_left_whole(self):
+        folder = self.home / "locked"
+        folder.mkdir()
+        rc = folder / ".zshrc"
+        rc.write_text(self.ORIGINAL)
+        rc.chmod(0o600)
+        folder.chmod(0o500)
+        self.addCleanup(folder.chmod, 0o700)
+        self.install(code=1, env={"ZDOTDIR": str(folder)})
+        self.assertEqual(rc.read_text(), self.ORIGINAL)
+        folder.chmod(0o700)
+        self.install(env={"ZDOTDIR": str(folder)})
+        self.assertEqual(rc.stat().st_mode & 0o777, 0o600)
+
+    def test_a_missing_marker_stops_install_and_undo_without_printing_the_file(self):
+        self.install()
+        script = self.installed
+        installed = self.rc.read_text()
+        for marker in ("# >>> panhue >>>\n", "# <<< panhue <<<\n"):
+            with self.subTest(marker):
+                self.rc.write_text(installed.replace(marker, ""))
+                before = self.snapshot()
+                for run, args in ((None, ()), (script, ("--uninstall",))):
+                    output = self.install(*args, script=run, code=1)
+                    self.assertNotIn("hunter2", output)
+                    self.assertEqual(self.snapshot(), before)
+
+    def test_a_moved_startup_folder_is_refused(self):
+        other = self.home / "zdot"
+        other.mkdir()
+        (self.home / ".zshenv").write_text(f"# mine\nexport ZDOTDIR={other}\n")
+        before = self.snapshot()
+        self.assertIn("ZDOTDIR", self.install(code=1))
+        self.assertEqual(self.snapshot(), before)
+        (self.home / ".zshenv").write_text(f"# mine\n: ${{ZDOTDIR:={other}}}\n")
+        self.assertIn("ZDOTDIR", self.install(code=1))
+        self.assertEqual(self.snapshot().keys() - before.keys(), set())
+        (self.home / ".zshenv").write_text('[[ -f "$HOME/more" ]] && source "$HOME/more"\n')
+        self.assertIn("ZDOTDIR", self.install(code=1))
+        self.assertEqual(self.snapshot().keys() - before.keys(), set())
+        (self.home / ".zshenv").write_text("# only a note\n")
+        self.install()
+        before = self.snapshot()
+        self.assertIn("Uninstall first", self.install(code=1, env={"ZDOTDIR": str(other)}))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_files_panhue_did_not_create_are_never_overwritten_or_removed(self):
+        mine = self.home / "mine"
+        mine.mkdir()
+        folder = self.home / ".local/share/panhue"
+        folder.mkdir(parents=True)
+        for name in ("manifest", "added-zshrc.path", "install"):
+            with self.subTest(name):
+                # The same first lines as Panhue's installer do not make it Panhue's
+                (folder / name).write_text("#!/bin/zsh -f\n# Install, check or undo Panhue.\n"
+                                           if name == "install" else "my own list\n")
+                before = self.snapshot()
+                self.install(code=1)
+                self.install("--uninstall", code=1)
+                self.assertEqual(self.snapshot(), before)
+                (folder / name).unlink()
+        (folder / "current").symlink_to(mine)
+        before = self.snapshot()
+        self.assertIn("did not create", self.install(code=1))
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual((folder / "current").readlink(), mine)
+        (folder / "current").unlink()
+        self.install()
+        (folder / "current/notes").write_text("keep\n")
+        kept = (folder / "current/notes").resolve()
+        self.install("--uninstall", script=self.installed)
+        self.assertEqual(kept.read_text(), "keep\n")
+
+    def faulty(self, name, body):
+        """A PATH on which one system tool misbehaves as the body says."""
+        folder = self.home / "faulty"
+        folder.mkdir(exist_ok=True)
+        (folder / name).write_text(f'#!/bin/sh\n{body}\nexec /bin/{name} "$@"\n')
+        (folder / name).chmod(0o755)
+        return {"PATH": f"{folder}:/usr/bin:/bin"}
+
+    def test_a_failed_update_leaves_the_old_version_whole(self):
+        self.install()
+        names = ("core/panhue.zsh", "core/themes.zsh", "core/rules.zsh")
+        old = {n: (self.loaded_folder() / n).read_text() for n in names}
+        for name in names:
+            with (self.download / name).open("a") as handle:
+                handle.write("# newer\n")
+        fault = self.faulty("mv", 'for a; do case "$a" in */current|*/rules.zsh) exit 1;; esac; done')
+        self.install(code=1, env=fault)
+        self.assertEqual({n: (self.loaded_folder() / n).read_text() for n in names}, old)
+
+    def test_undo_can_be_retried_after_a_removal_fails(self):
+        real = self.home / "dotfiles/zshrc"
+        real.parent.mkdir()
+        self.rc.rename(real)
+        self.rc.symlink_to(real)
+        for stuck in ("README.md", "current", "panhue/manifest", "panhue/install"):
+            with self.subTest(stuck):
+                self.install()
+                fault = self.faulty("rm", f'for a; do case "$a" in */{stuck}) exit 1;; esac; done')
+                self.install("--uninstall", script=self.installed, code=1, env=fault)
+                self.install("--uninstall", script=self.installed)
+                self.assertFalse((self.home / ".local/share/panhue").exists())
+                self.assertEqual(real.read_text(), self.ORIGINAL)
+
+    def test_an_undo_command_replaced_after_install_is_left_alone(self):
+        self.install()
+        written = self.installed.read_text()
+        # The last one is an edit that keeps the line naming the install
+        for mine in ("print mine\n", written + "print mine\n", (self.download / "install").read_text(),
+                     written.replace("usage() {", "print mine\nusage() {")):
+            with self.subTest(mine[-30:]):
+                self.installed.write_text(mine)
+                before = self.snapshot()
+                self.install(code=1)
+                self.install("--uninstall", code=1)
+                self.assertEqual(self.snapshot(), before)
+        self.installed.write_text(written)
+        self.install("--uninstall", script=self.installed)
+        self.assertFalse(self.installed.exists())
+
+    def test_an_undo_interrupted_before_its_last_step_can_be_run_again(self):
+        interrupt = 'for a; do case "$a" in */panhue/install) kill -9 $PPID; exit 1;; esac; done'
+        for name, script, args in (("undo", self.installed, ("--uninstall",)), ("install", None, ())):
+            with self.subTest(name):
+                self.install()
+                self.install("--uninstall", script=self.installed, code=-9, env=self.faulty("rm", interrupt))
+                left = self.installed.read_text()
+                # Another copy of the installer, or a changed one, is not what this install wrote
+                for other in ((self.download / "install").read_text(), left + "print mine\n"):
+                    self.installed.write_text(other)
+                    self.install(code=1)
+                    self.install("--uninstall", code=1)
+                    self.assertEqual(self.installed.read_text(), other)
+                self.installed.write_text(left)
+                self.install(*args, script=script)
+        self.install("--uninstall", script=self.installed)
+        self.assertFalse((self.home / ".local/share/panhue").exists())
+        self.assertEqual(self.rc.read_text(), self.ORIGINAL)
+
+    def test_a_shell_reads_one_version_while_an_update_switches(self):
+        self.install()
+        old = self.loaded_folder().resolve()
+        newer = old.parent / "99999999-999999-1"
+        shutil.copytree(old, newer)
+        with (newer / "core/themes.zsh").open("a") as handle:
+            handle.write("print MIXED\n")
+        # The update lands just after this shell has opened the old entry file
+        entry = old / "core/panhue.zsh"
+        entry.write_text(f'command ln -sfh versions/{newer.name} "$HOME/.local/share/panhue/current"\n'
+                         + entry.read_text())
+        self.assertNotIn("MIXED", self.shell().start)
+
+    def test_an_update_keeps_the_version_open_shells_read(self):
+        self.install()
+        old = self.loaded_folder().resolve()
+        self.install()
+        self.assertNotEqual(self.loaded_folder().resolve(), old)
+        self.assertTrue((old / "core/themes.zsh").is_file())
+
+    def test_undo_does_not_follow_a_linked_program_folder(self):
+        self.install()
+        core = self.loaded_folder().resolve() / "core"
+        mine = self.home / "mine"
+        core.rename(mine)
+        core.symlink_to(mine)
+        self.install("--uninstall", script=self.installed, code=1)
+        self.assertTrue((mine / "themes.zsh").is_file())
+
+    def test_undo_leaves_colors_and_caches_it_cannot_prove_it_made(self):
+        kept = [self.home / ".local/state/panhue/projects", self.home / ".cache/panhue/recent"]
+        for path in kept:
+            path.parent.mkdir(parents=True)
+            path.write_text("mine\n")
+        self.install()
+        self.install("--uninstall", script=self.installed)
+        self.assertEqual([p.read_text() for p in kept], ["mine\n", "mine\n"])
+
+    def test_a_shell_starting_during_undo_stays_inert(self):
+        config = self.home / ".config/panhue/config.zsh"
+        for gone, unreadable in (("core/themes.zsh", False), ("core/rules.zsh", False),
+                                 ("rules/defaults.rules", False), ("rules/defaults.rules", True)):
+            with self.subTest(gone, unreadable=unreadable):
+                self.install()
+                config.write_text("print PRIVATE-RAN\n")
+                (self.loaded_folder() / gone).unlink()
+                if unreadable:
+                    # Passes a "may I read it" test and then fails to be read
+                    (self.loaded_folder() / gone).mkdir()
+                pane = self.shell()
+                output = pane.start + pane.run("print hooks=${(M)precmd_functions:#_panhue*}. names=${+functions[wname]}.")
+                self.assertEqual(backgrounds(output), [])
+                self.assertIn("hooks=. names=0.", output)
+                self.assertNotIn("PRIVATE-RAN", output)
+
+    def test_an_undo_target_that_became_a_link_is_not_followed(self):
+        self.install()
+        other = self.home / "other"
+        other.write_text(self.rc.read_text())
+        self.rc.unlink()
+        self.rc.symlink_to(other)
+        before = other.read_text()
+        self.install("--uninstall", script=self.installed, code=1)
+        self.assertEqual(other.read_text(), before)
+
+    def test_two_edited_files_with_one_name_get_two_backups(self):
+        startup = self.home / "dotfiles/config"
+        settings = self.home / "settings/ghostty/config"
+        startup.parent.mkdir()
+        settings.parent.mkdir(parents=True)
+        self.rc.rename(startup)
+        self.rc.symlink_to(startup)
+        settings.write_text("macos-titlebar-style = hidden\n")
+        xdg = {"XDG_CONFIG_HOME": str(self.home / "settings")}
+        self.install()
+        self.install("--show-titles", "--yes", env=xdg)
+        before = {startup.read_text(), settings.read_text()}
+        self.install("--uninstall", script=self.installed, env=xdg)
+        kept = [p.read_text() for p in (self.home / ".local/share/panhue-backups").rglob("config")]
+        self.assertLessEqual(before, set(kept))
+
+    def test_only_a_running_install_holds_the_lock(self):
+        folder = self.home / ".local/share/panhue-backups"
+        folder.mkdir(parents=True)
+        with (folder / "lock").open("a") as lock:
+            fcntl.lockf(lock, fcntl.LOCK_EX)
+            self.assertIn("is running", self.install(code=1))
+        # The file a finished or killed run leaves behind blocks nothing
+        self.install()
+
+    def answer_after(self, meanwhile):
+        """Runs the title preview in a terminal, edits, then says yes."""
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execve(str(self.download / "install"), ["install", "--show-titles"],
+                      {"HOME": str(self.home), "PATH": "/usr/bin:/bin"})
+        output = b""
+        while b"[y/N]" not in output:
+            self.assertTrue(select.select([fd], [], [], 20)[0], output)
+            output += os.read(fd, 4096)
+        meanwhile()
+        os.write(fd, b"y\r")
+        try:
+            while select.select([fd], [], [], 20)[0] and os.read(fd, 4096):
+                pass
+        except OSError:
+            pass
+        os.close(fd)
+        return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+
+    def test_settings_changed_during_the_title_preview_stop_it(self):
+        self.ghostty.parent.mkdir(parents=True)
+        self.ghostty.write_text("macos-titlebar-style = hidden\n")
+        self.install()
+        newer = "macos-titlebar-style = hidden\nshell-integration-features = no-sudo\n"
+        self.assertEqual(self.answer_after(lambda: self.ghostty.write_text(newer)), 1)
+        self.assertEqual(self.ghostty.read_text(), newer)
+
+    def test_a_settings_link_moved_during_the_title_preview_stops_it(self):
+        first, second = self.home / "first", self.home / "second"
+        for file in (first, second):
+            file.write_text("macos-titlebar-style = hidden\n")
+        self.ghostty.parent.mkdir(parents=True)
+        self.ghostty.symlink_to(first)
+        self.install()
+
+        def move():
+            self.ghostty.unlink()
+            self.ghostty.symlink_to(second)
+
+        self.assertEqual(self.answer_after(move), 1)
+        self.assertEqual(second.read_text(), "macos-titlebar-style = hidden\n")
+
+    def test_title_lines_edited_during_undo_are_not_reported_as_removed(self):
+        self.ghostty.parent.mkdir(parents=True)
+        self.ghostty.write_text("macos-titlebar-style = hidden\n")
+        self.install()
+        self.install("--show-titles", "--yes")
+        # The startup file's backup falls between the check and the second edit
+        fault = self.faulty("cp", f'case "$*" in *panhue-backups*/.zshrc) '
+                                  f'/usr/bin/sed -i "" s/transparent/tabs/ "{self.ghostty}";; esac')
+        output = self.install("--uninstall", script=self.installed, code=1, env=fault)
+        self.assertNotIn("Panhue is removed", output)
+        self.assertIn("tabs", self.ghostty.read_text())
+        self.assertTrue(self.installed.exists())
+
+    def test_a_settings_file_that_becomes_a_link_during_undo_is_not_edited(self):
+        self.ghostty.parent.mkdir(parents=True)
+        self.ghostty.write_text("macos-titlebar-style = hidden\n")
+        self.install()
+        self.install("--show-titles", "--yes")
+        copy = self.home / "copy"
+        fault = self.faulty("cp", f'case "$*" in *panhue-backups*/.zshrc) /bin/cp "{self.ghostty}" "{copy}"; '
+                                  f'/bin/ln -sf "{copy}" "{self.ghostty}";; esac')
+        self.install("--uninstall", script=self.installed, code=1, env=fault)
+        self.assertTrue(self.ghostty.is_symlink())
+        self.assertIn("# >>> panhue titles >>>", copy.read_text())
+
+    def test_an_edit_made_while_installing_is_not_overwritten(self):
+        # The backup copy is the last step before the replacement
+        fault = self.faulty("cp", f'case "$*" in *panhue-backups*) echo "export NEW=1" >> "{self.rc}";; esac')
+        self.install(code=1, env=fault)
+        self.assertEqual(self.rc.read_text(), self.ORIGINAL + "export NEW=1\n")
+        self.install()
+        script = self.installed
+        edited = self.rc.read_text()
+        self.install("--uninstall", script=script, code=1, env=fault)
+        self.assertEqual(self.rc.read_text(), edited + "export NEW=1\n")
+
+    def test_lines_left_without_their_markers_stop_undo(self):
+        self.ghostty.parent.mkdir(parents=True)
+        self.ghostty.write_text("macos-titlebar-style = hidden\n")
+        self.install()
+        self.install("--show-titles", "--yes")
+        script = self.installed
+        rc, config = self.rc.read_text(), self.ghostty.read_text()
+        loader = rc.replace(">>> panhue", "panhue").replace("<<< panhue", "panhue").replace("[[ -r", "[[ -f")
+        preset = "".join(line for line in config.splitlines(True)
+                         if "panhue" not in line and "titlebar" not in line)
+        for file, broken in ((self.rc, loader), (self.ghostty, preset)):
+            with self.subTest(file.name):
+                self.rc.write_text(rc)
+                self.ghostty.write_text(config)
+                file.write_text(broken)
+                before = self.snapshot()
+                self.install("--uninstall", script=script, code=1)
+                self.assertEqual(self.snapshot(), before)
+
+    def test_a_startup_link_moved_elsewhere_still_undoes_the_edited_file(self):
+        first, second = self.home / "first", self.home / "second"
+        self.rc.rename(first)
+        self.rc.symlink_to(first)
+        self.install()
+        script = self.installed
+        second.write_text(first.read_text())
+        self.rc.unlink()
+        self.rc.symlink_to(second)
+        before = self.snapshot()
+        self.assertIn("Uninstall first", self.install(code=1))
+        self.install("--uninstall", script=script, code=1)
+        self.assertEqual(self.snapshot(), before)
+        second.write_text("export OTHER=1\n")
+        self.install("--uninstall", script=script)
+        self.assertEqual(first.read_text(), self.ORIGINAL)
+        self.assertEqual(second.read_text(), "export OTHER=1\n")
+
+    def test_title_preset_keeps_one_undo_target_after_the_config_folder_changes(self):
+        configs = [self.home / name / "ghostty/config" for name in ("one", "two")]
+        for config in configs:
+            config.parent.mkdir(parents=True)
+            config.write_text("macos-titlebar-style = hidden\n")
+        self.install()
+        for config in configs:
+            self.install("--show-titles", "--yes", env={"XDG_CONFIG_HOME": str(config.parent.parent)})
+        self.install("--uninstall", script=self.installed)
+        self.assertEqual([c.read_text() for c in configs], ["macos-titlebar-style = hidden\n"] * 2)
+
+    def test_a_wrapper_added_before_a_reload_keeps_panhue_off(self):
+        self.install()
+        pane = self.shell()
+        (self.home / "wrappers.zsh").write_text(WRAPPERS)
+        self.rc.write_text('source "$HOME/wrappers.zsh"\n' + self.rc.read_text())
+        self.assertIn("Panhue is off", pane.run("source ~/.zshrc"))
+        later = pane.run("claude")
+        self.assertEqual(backgrounds(later), [])
+        self.assertFalse([t for t in titles(later) if "AGENT" in t])
+
+    def test_wrappers_from_another_file_keep_panhue_off_until_chosen(self):
+        (self.home / "wrappers.zsh").write_text(WRAPPERS)
+        self.rc.write_text(self.ORIGINAL + 'source "$HOME/wrappers.zsh"\n')
+        self.install()
+        output = self.shell().start
+        self.assertIn("Panhue is off", output)
+        self.assertEqual(backgrounds(output), [])
+        self.install("--take-over-wrappers")
+        self.assertEqual(len(backgrounds(self.shell().start)), 1)
+
+    def test_title_preset_leaves_included_settings_alone(self):
+        self.ghostty.parent.mkdir(parents=True)
+        original = "macos-titlebar-style = hidden\nconfig-file = more\n"
+        self.ghostty.write_text(original)
+        self.install()
+        output = self.install("--show-titles", "--yes")
+        self.assertIn("Nothing changed", output)
+        # No replacement is offered for settings it could not read in full
+        self.assertNotIn("shell-integration-features =", output)
+        self.assertEqual(self.ghostty.read_text(), original)
+
+    def test_wrappers_need_a_choice_and_keep_their_side_effects(self):
+        self.rc.write_text(self.ORIGINAL + WRAPPERS)
+        before = self.snapshot()
+        refusal = self.install(code=2)
+        self.assertIn("ghostty_apply_theme", refusal)
+        self.assertNotIn("hunter2", refusal)
+        self.assertEqual(self.snapshot(), before)
+        self.stub("gcloud", 'echo "proxy=[$HTTPS_PROXY]"')
+        self.install("--take-over-wrappers")
+        self.install()  # a later update remembers the choice
+        pane = self.shell()
+        pane.run("export HTTPS_PROXY=http://proxy.invalid")
+        output = pane.run("gcloud compute start-iap-tunnel vm 22")
+        self.assertIn("proxy=[]", output)
+        self.assertEqual(backgrounds(output)[0], background("Gruvbox Dark"))
+        self.assertFalse({"#123456", "#654321"} & set(backgrounds(output)))
+        self.assertEqual([t.split(" · ", 1)[1] for t in titles(output)],
+                         ["~ · SERVING · gcloud compute start-iap-tunnel", "~ · last: SERVING · gcloud compute start-iap-tunnel"])
+
+    def test_title_preset_is_previewed_retains_features_and_undoes(self):
+        self.ghostty.parent.mkdir(parents=True)
+        original = "theme = TokyoNight Storm\nmacos-titlebar-style = hidden\nshell-integration-features = no-cursor\n"
+        self.ghostty.write_text(original)
+        self.install()
+        self.assertIn("Nothing changed", self.install("--show-titles"))
+        self.assertEqual(self.ghostty.read_text(), original)
+        self.install("--show-titles", "--yes")
+        self.install("--show-titles", "--yes")
+        added = self.ghostty.read_text()[len(original):]
+        self.assertEqual(added.splitlines()[1:-1], ["macos-titlebar-style = transparent",
+                                                    "shell-integration-features = no-cursor,no-title"])
+        valid = subprocess.run([str(GHOSTTY), "+validate-config", f"--config-file={self.ghostty}"],
+                               capture_output=True, text=True, env={"HOME": str(self.home)})
+        self.assertEqual(valid.returncode, 0, valid.stdout + valid.stderr)
+        self.install("--uninstall", script=self.installed)
+        self.assertEqual(self.ghostty.read_text(), original)
+
+
+class TryInOnePane(Scratch):
+    """Requirement: one command shows Panhue in a pane without reading or changing the
+    person's settings, and exit gives their pane its own colors back."""
+
+    RESET = "\x1b]21;foreground;background;cursor;cursor_text;selection_foreground;selection_background;0;1;"
+
+    def test_a_trial_shell_colors_each_project_and_leaves_the_persons_shell_as_it_was(self):
+        (self.home / "tmp").mkdir()
+        self.zshrc('print x >> "$HOME/read-by"\n')
+        own = Shell(self.home, env={"TMPDIR": str(self.home / "tmp")})
+        self.addCleanup(own.close)
+        docs, web = self.project("docs"), self.project("web")
+        # Where an earlier version kept its home: a link here must never be written through
+        reused = self.home / "tmp" / f"panhue-try-{os.getuid()}"
+        reused.mkdir()
+        (reused / ".zshrc").symlink_to(self.home / ".zshrc")
+        theirs = (self.home / ".zshrc").read_text()
+        before = sorted(p.name for p in self.home.iterdir())
+
+        def trial(then=None):
+            own.run(f"cd {docs}")
+            os.write(own.fd, f"'{REPO}/try'\r".encode())
+            # The banner and the prompt can arrive in one read, so wait only for the later one
+            started = own.read_until(b"panhue try docs")
+            self.assertIn("exit returns.", started)
+            self.assertTrue(title_text(started).startswith("docs"), titles(started))
+            seen = [backgrounds(started)[-1]]
+            if then:
+                os.write(own.fd, f"cd {then}\r".encode())
+                moved = own.read_until(f"panhue try {then.name}".encode())
+                self.assertTrue(title_text(moved).startswith(then.name), titles(moved))
+                seen.append(backgrounds(moved)[-1])
+            os.write(own.fd, b"exit\r")
+            ended = own.read_until(READY)
+            self.assertIn(self.RESET, ended)
+            self.assertNotIn("]11;#", ended)
+            return seen
+
+        first, second = trial(then=web)
+        self.assertNotEqual(first, second)
+        self.assertEqual(trial(), [first])
+        self.assertEqual((self.home / "read-by").read_text(), "x\n")
+        self.assertEqual((self.home / ".zshrc").read_text(), theirs)
+        self.assertEqual(sorted(p.name for p in self.home.iterdir()), before)
+        self.assertEqual(list((self.home / "tmp").iterdir()), [reused])
+
+    def test_a_trial_whose_startup_file_cannot_be_written_starts_nothing_and_leaves_nothing(self):
+        (self.home / "tmp").mkdir()
+        self.zshrc("")
+        own = Shell(self.home, env={"TMPDIR": str(self.home / "tmp")})
+        self.addCleanup(own.close)
+        # A file size limit of zero makes the real write fail, as a full disk would
+        shown = own.run(f"(trap '' XFSZ; ulimit -f 0; '{REPO}/try'); print status=$?")
+        self.assertIn("status=1", shown)
+        self.assertNotIn("exit returns.", shown)
+        self.assertEqual(list((self.home / "tmp").iterdir()), [])
+
+
+
+# AI titles. A local server stands in for the providers and scratch commands for the
+# keychain and Anthropic's tool, so no real account, key or login is ever touched.
+
+sys.dont_write_bytecode = True
+
+SECURITY_STUB = '''#!/usr/bin/python3
+import json, os, pathlib, shlex, sys
+store = pathlib.Path(os.environ["HOME"], "keychain.json")
+def marked(name):
+    mark = store.with_name(name)
+    return mark.read_text() if mark.exists() else None
+items = json.loads(store.read_text()) if store.exists() else {}
+def act(args):
+    name = args[args.index("-s") + 1]
+    if args[0] == "find-generic-password" and marked("keychain-unreadable") is not None:
+        return 51
+    if args[0] == "add-generic-password":
+        if marked("keychain-refuses") and name.endswith(marked("keychain-refuses")):
+            return 1
+        items[name] = args[args.index("-w") + 1]
+    elif name not in items:
+        return 44
+    elif args[0] == "find-generic-password":
+        print(items[name])
+    elif marked("keychain-locked") is not None:
+        return 51
+    else:
+        del items[name]
+    return 0
+with open(store.with_name("keychain-argv.log"), "a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\\n")
+if sys.argv[1] == "-i":
+    for line in sys.stdin:
+        # The real tool reads a short line buffer and still exits 0 after a failure
+        if len(line) < 4096:
+            act(shlex.split(line))
+    code = 0
+else:
+    code = act(sys.argv[1:])
+store.write_text(json.dumps(items))
+sys.exit(code)
+'''
+
+ANT_STUB = '''#!/bin/sh
+printf '%s key=%s\\n' "$*" "${ANTHROPIC_API_KEY-unset}" >> "$HOME/ant.log"
+case "$2" in
+  logout)
+    rm -f "$ANTHROPIC_CONFIG_DIR/credentials/panhue.json" || exit 1
+    if [ -f "$HOME/ant-logout-output" ]; then cat "$HOME/ant-logout-output" >&2; fi ;;
+esac
+'''
+# Standard error of the real ant 2.24.0 in the release rehearsal (PAN-59). It exited zero both times.
+ANT_SIGNED_OUT = '\u2713 Logged out of profile "panhue".\n'
+ANT_NOT_REVOKED = ('warning: could not revoke the tokens for profile "panhue" on the server, so they stay valid '
+                   'until they expire: revoke endpoint returned HTTP 500\n' + ANT_SIGNED_OUT)
+
+
+class Provider:
+    """Answers like the documented services and records what reached it."""
+
+    def __init__(self):
+        self.seen = []
+        self.title = "Building the docs"
+        self.status = 200
+        self.delay = 0
+        self.scope = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+        self.nonce = self.signer = None
+        self.expires = 3600
+        self.subject = "user-1"
+        # Statuses the next sign-out requests get, and what another pane does while a title is out
+        self.revoke_status, self.during_title = [], None
+        # The error names OpenAI's errors-and-recovery guide gives, per endpoint
+        self.code = self.stream_code = ""
+        self.token_status, self.token_code = 200, ""
+        provider = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.answer(b"")
+
+            def do_POST(self):
+                self.answer(self.rfile.read(int(self.headers["Content-Length"])))
+
+            def answer(self, body):
+                provider.seen.append((self.path, {k.lower(): v for k, v in self.headers.items()}, body.decode()))
+                time.sleep(provider.delay)
+                status, reply = provider.reply(self.path, body.decode())
+                with contextlib.suppress(OSError):
+                    self.send_response(status)
+                    if status == 302:
+                        self.send_header("Location", provider.url + "/elsewhere")
+                    self.end_headers()
+                    self.wfile.write(reply.encode())
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def reply(self, path, body):
+        if path == "/.well-known/openid-configuration":
+            return 200, json.dumps({"jwks_uri": self.url + "/jwks", "revocation_endpoint": self.url + "/revoke"})
+        if path == "/jwks":
+            return 200, json.dumps({"keys": [self.signer.jwk]})
+        if path == "/revoke":
+            return self.revoke_status.pop(0) if self.revoke_status else 200, ""
+        if path == "/v1/responses" and self.during_title:
+            meanwhile, self.during_title = self.during_title, None
+            meanwhile()
+        if path == "/token":
+            if self.token_status != 200:
+                return self.token_status, json.dumps({"error": self.token_code})
+            form = dict(urllib.parse.parse_qsl(body))
+            tokens = {"access_token": "access-1" * 300, "refresh_token": "refresh-1" * 100,
+                      "expires_in": self.expires, "scope": self.scope}
+            if form["grant_type"] == "refresh_token":
+                tokens.update(access_token="access-2", refresh_token="refresh-2", expires_in=3600)
+            else:
+                tokens["id_token"] = self.signer.sign({
+                    "iss": self.url, "aud": form["client_id"], "sub": self.subject,
+                    "exp": int(time.time()) + 600, "nonce": self.nonce})
+            return 200, json.dumps(tokens)
+        if self.status != 200:
+            return self.status, json.dumps({"error": {"message": "Incorrect API key provided: sk-secret",
+                                                      "code": self.code}})
+        if path == "/v1/models":
+            return 200, json.dumps({"models": [{"slug": "hidden-model", "visibility": "hide"},
+                                               {"slug": "gpt-6-luna", "visibility": "list"}]})
+        if path == "/v1/responses" and self.stream_code:
+            event = {"type": "response.failed", "response": {"error": {"code": self.stream_code}}}
+            return 200, f"data: {json.dumps(event)}\n\n"
+        if path == "/v1/responses" and json.loads(body).get("stream"):
+            events = [{"type": "response.output_text.delta", "delta": self.title},
+                      {"type": "response.completed", "response": {}}]
+            return 200, "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
+        if path == "/v1/responses":
+            return 200, json.dumps({"output": [{"type": "reasoning"}, {"type": "message", "content": [
+                {"type": "output_text", "text": self.title}]}]})
+        return 404, ""
+
+
+class Signer:
+    """A throwaway RSA key, to sign identity tokens the way the issuer does."""
+
+    def __init__(self, folder):
+        self.key = folder / "issuer.pem"
+        openssl = "/usr/bin/openssl"
+        subprocess.run([openssl, "genrsa", "-out", str(self.key), "2048"], check=True, capture_output=True)
+        modulus = subprocess.run([openssl, "rsa", "-in", str(self.key), "-noout", "-modulus"],
+                                 check=True, capture_output=True, text=True).stdout.strip().split("=")[1]
+        self.jwk = {"kty": "RSA", "kid": "k1", "n": self.b64(bytes.fromhex(modulus)), "e": "AQAB"}
+
+    @staticmethod
+    def b64(data):
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+    def sign(self, claims):
+        signed = ".".join(self.b64(json.dumps(part).encode()) for part in ({"alg": "RS256", "kid": "k1"}, claims))
+        signature = subprocess.run(["/usr/bin/openssl", "dgst", "-sha256", "-sign", str(self.key)],
+                                   input=signed.encode(), check=True, capture_output=True).stdout
+        return f"{signed}.{self.b64(signature)}"
+
+
+# The notice version the helper requires, so fixtures for a current acceptance follow it
+NOTICE = int(re.search(r"^NOTICE = (\d+)$", (REPO / "ai/panhue_ai.py").read_text(), re.M)[1])
+
+
+class WithProvider(Scratch):
+    def setUp(self):
+        super().setUp()
+        self.provider = Provider()
+        self.addCleanup(self.provider.close)
+        self.stub("ant", ANT_STUB.split("\n", 1)[1])
+        (self.home / "bin/security").write_text(SECURITY_STUB)
+        (self.home / "bin/security").chmod(0o755)
+        self.stub("open", "exit 0")
+        url = self.provider.url
+        self.owner("/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal")
+        self.addresses = {"PS": str(self.home / "bin/ps"),
+            "SECURITY": str(self.home / "bin/security"), "OPEN": str(self.home / "bin/open"),
+            "OPENAI_ISSUER": url, "OPENAI_AUTHORIZE": url + "/authorize", "OPENAI_TOKEN": url + "/token",
+            "OPENAI_API": url + "/v1"}
+
+    def owner(self, command):
+        """Stands in for the process list: what is found above the shell Panhue runs in."""
+        self.stub("ps", f'echo "1 {command}"')
+
+    def saved_by_earlier(self, provider, ident="0123456789ab"):
+        """What 0.1.0 left for a service this version leaves out, and a project allowed for it."""
+        config = self.home / ".config/panhue"
+        config.mkdir(parents=True, exist_ok=True)
+        record = {"provider": provider, "id": ident}
+        if provider == "claude-login":
+            folder = config / f"claude-{ident}"
+            (folder / "credentials").mkdir(parents=True)
+            (folder / "credentials/panhue.json").write_text("{}")
+            record.update(ant=str(self.home / "bin/ant"), folder=str(folder))
+        else:
+            item = base64.b64encode(json.dumps({"key": "sk-earlier-key"}).encode()).decode()
+            (self.home / "keychain.json").write_text(json.dumps({f"panhue-{provider}-{ident}-0": f"1.{item}"}))
+        record.update(model="earlier-model", destination=self.provider.url + "/earlier")
+        (config / "ai.json").write_text(json.dumps(record))
+        (config / "ai-owned.json").write_text(json.dumps([record]))
+        (config / "ai-projects").write_text(f"project\t/x\tdocs\t{ident}\t1\n")
+        return record
+
+    def redirect_helper(self, path):
+        """Points a scratch copy of the helper at the stand-ins. The product has no such setting."""
+        source = path.read_text()
+        for name, value in self.addresses.items():
+            source, count = re.subn(rf'^{name} = ".*"$', f"{name} = {value!r}", source, flags=re.M)
+            assert count == 1, name
+        path.write_text(source)
+
+    def load_helper(self):
+        path = self.home / "helper/panhue_ai.py"
+        path.parent.mkdir(exist_ok=True)
+        shutil.copy(REPO / "ai/panhue_ai.py", path)
+        shutil.copy(REPO / "PRIVACY.md", self.home / "PRIVACY.md")
+        self.redirect_helper(path)
+        spec = importlib.util.spec_from_file_location("panhue_ai_under_test", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def stored(self):
+        store = self.home / "keychain.json"
+        return json.loads(store.read_text()) if store.exists() else {}
+
+    def wtitles(self, *arguments, source=REPO, cwd=None):
+        shell = ('_PANHUE_HOME=$1; shift; source "$_PANHUE_HOME/core/themes.zsh"; '
+                 'source "$_PANHUE_HOME/core/ai.zsh"; wtitles "$@"')
+        return subprocess.run(["/bin/zsh", "-fc", shell, "zsh", str(source), *arguments],
+                              cwd=cwd or self.home, input="y\n", capture_output=True, check=True, text=True,
+                              env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"}).stdout
+
+
+class Adapters(WithProvider):
+    """Requirement: ChatGPT and the OpenAI API key, nothing picked for the person,
+    no silent switch, and credentials kept in the keychain."""
+
+    def setUp(self):
+        super().setUp()
+        self.ai = self.load_helper()
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.home), "PATH": f"{self.home}/bin:/usr/bin:/bin",
+                                               "ANTHROPIC_API_KEY": "the-persons-own-key"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for mark in self.ai.ASSISTANT_MARKS:
+            os.environ.pop(mark, None)
+
+    def connect(self, *answers, key="", callback=None):
+        answers = list(answers)
+        output = io.StringIO()
+
+        def answer(prompt=""):
+            output.write(prompt)
+            return answers.pop(0)
+
+        with mock.patch("builtins.input", answer), mock.patch("getpass.getpass", lambda prompt: key), \
+                mock.patch("sys.stdin.isatty", lambda: True), contextlib.redirect_stdout(output), \
+                mock.patch.object(self.ai, "open_page", callback or (lambda url: self.fail("opened a page"))):
+            code = self.ai.connect()
+        self.assertEqual(answers, [], output.getvalue())
+        return code, output.getvalue()
+
+    def browser(self, **changes):
+        """Plays the person's browser: returns to the address the sign-in page was given."""
+        def open_page(url):
+            self.asked = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+            self.provider.nonce = self.asked["nonce"]
+            query = {"state": self.asked["state"], "code": "one-code", "client_id": "oaiapp_1", **changes}
+
+            def visit():
+                for extra in ({"state": "forged", "code": "forged-code"}, {}):
+                    target = f"{self.asked['redirect_uri']}?{urllib.parse.urlencode({**query, **extra})}"
+                    try:
+                        urllib.request.urlopen(target, timeout=5).read()
+                    except urllib.error.HTTPError as error:
+                        error.close()
+            threading.Thread(target=visit, daemon=True).start()
+        return open_page
+
+    def posts(self):
+        return [(path, headers, json.loads(body)) for path, headers, body in self.provider.seen
+                if body.startswith("{")]
+
+    # Intent: 0.2.0 offers these two only, the key marked as not checked live
+    def test_return_skips_and_only_the_two_openai_connections_are_offered(self):
+        code, output = self.connect("")
+        self.assertEqual(code, 0)
+        offered = [line.strip() for line in output.splitlines() if re.match(r"\s+\d\) ", line)]
+        self.assertEqual(len(offered), 2, output)
+        self.assertTrue(offered[0].startswith("1) Continue with ChatGPT"), output)
+        self.assertTrue(offered[1].startswith("2) OpenAI API key"), output)
+        self.assertIn("not checked live", offered[1])
+        for name in ("Gemini", "Claude"):
+            self.assertNotIn(name, output)
+        self.assertEqual((self.provider.seen, self.stored(), self.ai.connection()), ([], {}, None))
+
+    def test_the_api_key_gets_its_documented_request_and_nothing_else(self):
+        code, output = self.connect("2", "y", "", "y", key="sk-scratch-key")
+        self.assertEqual(code, 0, output)
+        self.assertIn(f"Requests go to: {self.provider.url}/v1/responses", output)
+        self.assertEqual([p for p, _, _ in self.provider.seen], ["/v1/responses"])
+        self.assertEqual(self.posts()[0][1]["authorization"], "Bearer sk-scratch-key")
+        self.assertNotIn("sk-scratch-key", output + self.ai.connection_file().read_text())
+        self.assertNotIn("sk-scratch-key", (self.home / "keychain-argv.log").read_text())
+        self.assertEqual(self.ai.connection_file().stat().st_mode & 0o777, 0o600)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.ai.disconnect()
+        self.assertEqual((self.stored(), self.ai.connection()), ({}, None))
+
+    def test_chatgpt_sign_in_uses_the_plan_refreshes_and_signs_out(self):
+        self.provider.signer = Signer(self.home)
+        self.provider.expires = 30
+        code, output = self.connect("1", "y", "1", "y", "", callback=self.browser())
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.asked["client_id"], "dynamic_agent_client")
+        self.assertIn("chatgpt.tokens.use.direct", self.asked["scope"].split())
+        self.assertRegex(self.asked["redirect_uri"], r"^http://127\.0\.0\.1:\d+/auth/callback$")
+        exchange = dict(urllib.parse.parse_qsl(next(b for p, _, b in self.provider.seen if p == "/token")))
+        self.assertEqual(Signer.b64(hashlib.sha256(exchange["code_verifier"].encode()).digest()),
+                         self.asked["code_challenge"])
+        self.assertEqual((exchange["client_id"], exchange["code"]), ("oaiapp_1", "one-code"))
+        self.assertIn("Signed in to ChatGPT as user-1.", output)
+        self.assertIn("model gpt-6-luna", output)
+        # 0.1.0 panes start a request only for a connection that has a "destination"
+        self.assertNotIn("destination", self.ai.connection())
+        sent = self.posts()[-1][2]
+        self.assertEqual((sent["model"], sent["store"], sent["stream"]), ("gpt-6-luna", False, True))
+        self.assertNotIn("max_output_tokens", sent)
+        # The long sign-in survives the keychain tool's short input line
+        self.assertGreater(len(self.stored()), 3)
+        # The saved access token is about to expire, so the next use refreshes and rotates it
+        self.assertEqual(self.ai.credential(self.ai.connection()), "access-2")
+        saved = self.ai.keychain_get(self.ai.credential_name(self.ai.connection()))
+        self.assertEqual(saved["refresh"], "refresh-2")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.ai.disconnect()
+        revoked = dict(urllib.parse.parse_qsl(self.provider.seen[-1][2]))
+        self.assertEqual((revoked["token"], revoked["client_id"]), ("refresh-2", "oaiapp_1"))
+        self.assertEqual(self.stored(), {})
+
+    def test_a_sign_in_that_does_not_check_out_saves_nothing(self):
+        self.provider.signer = Signer(self.home)
+        for name, change, expected in (
+            ("cancelled", {"callback": self.browser(error="access_denied")}, "cancelled or refused"),
+            ("another key", {"jwk": Signer(self.home / "bin").jwk}, "did not check out"),
+            ("no client", {"callback": self.browser(client_id="")}, "own client id"),
+        ):
+            with self.subTest(name):
+                self.ai.accounts_file().unlink(missing_ok=True)
+                real_jwk = self.provider.signer.jwk
+                self.provider.signer.jwk = change.get("jwk", real_jwk)
+                code, output = self.connect("1", "y", callback=change.get("callback", self.browser()))
+                self.provider.signer.jwk = real_jwk
+                self.assertEqual(code, 1, output)
+                self.assertIn(expected, output)
+                self.assertEqual((self.stored(), self.ai.connection()), ({}, None))
+                self.assertNotIn("/v1/responses", [p for p, _, _ in self.provider.seen])
+                # A grant the service issued but Panhue will not keep is ended
+                if name == "another key":
+                    self.assertEqual(self.provider.seen[-1][0], "/revoke")
+        with self.assertRaisesRegex(self.ai.Failed, "not finished in time"):
+            with mock.patch.object(self.ai, "open_page", lambda url: None):
+                self.ai.sign_in_chatgpt({}, wait=0.2)
+
+    def test_a_saved_account_that_returns_as_someone_else_is_refused(self):
+        self.signed_in()
+        before = (self.ai.connection(), self.stored())
+        self.provider.subject = "user-2"
+        code, output = self.connect("1", "y", "1", callback=self.browser())
+        self.assertEqual(code, 1, output)
+        self.assertIn("not the account you chose", output)
+        self.assertEqual((self.ai.connection(), self.stored()), before)
+
+    # Intent for the ChatGPT tests below: PAN-47's "Fix and keep sign-in" delivery list
+
+    def signed_in(self, *picked, **changes):
+        """Connects ChatGPT; picked is the account choice once any account is saved."""
+        self.provider.signer = self.provider.signer or Signer(self.home)
+        first = [] if self.ai.accounts().get("welcomed") else [""]
+        code, output = self.connect("1", "y", *picked, "1", "y", *first, callback=self.browser(**changes))
+        self.assertEqual(code, 0, output)
+        return output
+
+    def title(self):
+        """One title request as a pane in an allowed project makes it."""
+        line = f"project\t/x\tdocs\t{self.ai.connection()['id']}\t1"
+        (self.home / ".config/panhue/ai-projects").write_text(line + "\n")
+        before = len(self.provider.seen)
+        sent = io.StringIO(f"{self.ai.connection()['id']}\n{line}\n\ngit status\n")
+        with mock.patch("sys.stdin", sent), contextlib.redirect_stdout(io.StringIO()):
+            try:
+                self.ai.title()
+            finally:
+                signal.alarm(0)
+        return [path for path, _, _ in self.provider.seen[before:]]
+
+    def said(self, command, *answers):
+        with mock.patch("builtins.input", mock.Mock(side_effect=list(answers))), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            command()
+        return output.getvalue()
+
+    def keychain_reads(self, account):
+        """Calls of the keychain stand-in that asked for a saved sign-in."""
+        log = self.home / "keychain-argv.log"
+        calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        return [c for c in calls if c[0] == "find-generic-password" and any(account in word for word in c)]
+
+    def revoked(self):
+        return [path for path, _, _ in self.provider.seen].count("/revoke")
+
+    def earlier_sign_in(self):
+        """What 0.1.0 left: a connection and its tokens, and no accepted notice."""
+        config = self.home / ".config/panhue"
+        config.mkdir(parents=True, exist_ok=True)
+        old = {"provider": "chatgpt", "id": "0123456789ab", "client_id": "oaiapp_1",
+               "host_id": "urn:uuid:11111111-2222-4333-8444-555555555555", "subject": "user-1",
+               "account": "user-1", "model": "gpt-6-luna", "destination": self.provider.url + "/v1/responses"}
+        (config / "ai.json").write_text(json.dumps(old))
+        self.ai.keychain_set("chatgpt-0123456789ab",
+                             {"access": "a", "refresh": "r", "expires": 0, "subject": "user-1"})
+        (self.home / "keychain-argv.log").unlink()
+        return old
+
+    def test_the_privacy_notice_comes_first_and_return_keeps_ordinary_titles(self):
+        code, output = self.connect("1", "")
+        self.assertEqual(code, 0, output)
+        notice = (REPO / "PRIVACY.md").read_text()
+        self.assertIn(notice, output)
+        self.assertLess(output.index(notice), output.index("Accept this notice"))
+        self.assertIn("Titles stay as they are.", output)
+        self.assertEqual((self.provider.seen, self.stored(), self.ai.connection()), ([], {}, None))
+        self.assertFalse((self.home / "keychain-argv.log").exists())
+        for name in (".local/state/panhue/ai-host-id", ".config/panhue/ai-accounts.json"):
+            self.assertFalse((self.home / name).exists(), name)
+        (self.home / "PRIVACY.md").unlink()
+        code, output = self.connect_stopped("1")
+        self.assertIn("privacy notice is missing", output)
+        self.assertEqual(self.provider.seen, [])
+
+    def connect_stopped(self, *answers, callback=None):
+        with mock.patch("sys.stdin.isatty", lambda: True), \
+                mock.patch("builtins.input", mock.Mock(side_effect=list(answers))), \
+                mock.patch.object(self.ai, "open_page", callback or (lambda url: self.fail("opened a page"))), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            code = self.ai.main(["connect"])
+        return code, output.getvalue()
+
+    def test_a_sign_in_saved_by_an_earlier_version_waits_for_the_notice(self):
+        old = self.earlier_sign_in()
+        self.ai.hold_earlier()
+        held = self.ai.connection()
+        self.assertEqual(self.title(), [])
+        with self.assertRaisesRegex(self.ai.Failed, "privacy notice"):
+            self.ai.credential(held)
+        self.assertIn("paused until you read the privacy notice", self.said(self.ai.offer))
+        self.connect("1", "")
+        self.assertEqual((self.provider.seen, self.ai.connection()), ([], held))
+        self.assertFalse(self.ai.accounts_file().exists())
+        self.assertEqual(self.keychain_reads("chatgpt-0123456789ab"), [])
+        self.signed_in("1")
+        self.assertEqual(self.asked["client_id"], old["client_id"])
+        self.assertNotEqual(self.asked["ext_agent_host_id"], old["host_id"])
+        self.assertEqual(self.title(), ["/v1/responses"])
+
+    # Intent for the next three: the captain's complete notice, true to the code (PAN-61)
+
+    def test_the_notice_shows_the_version_that_has_to_be_accepted(self):
+        stated = re.search(r"^Version (\d+), effective \w+ \d{1,2}, \d{4}$",
+                           (REPO / "PRIVACY.md").read_text(), re.M)
+        self.assertIsNotNone(stated)
+        self.assertEqual(int(stated[1]), self.ai.NOTICE)
+
+    def test_a_sign_in_that_accepted_the_first_notice_waits_for_the_new_one(self):
+        self.signed_in()
+        # What a build showing the first notice saved
+        first = {**self.ai.connection(), "notice": 1}
+        self.ai.write_private(self.ai.connection_file(), json.dumps(first))
+        self.assertEqual(self.title(), [])
+        self.assertIn("paused until you read the privacy notice", self.said(self.ai.status))
+        self.signed_in("1")
+        self.assertEqual(self.title(), ["/v1/responses"])
+
+    def test_the_notice_names_every_file_kept_and_permission_asked_for(self):
+        notice = (REPO / "PRIVACY.md").read_text()
+        self.signed_in()
+        self.provider.status = 500
+        self.title()
+        kept = [path.name for folder in (".config/panhue", ".local/state/panhue")
+                for path in (self.home / folder).iterdir() if path.stat().st_size]
+        self.assertIn("ai-paused", kept)
+        for name in kept + self.asked["scope"].split():
+            with self.subTest(name):
+                self.assertIn(f"`{name}`", notice)
+
+    def test_a_held_chatgpt_sign_in_can_still_be_disconnected(self):
+        old = self.earlier_sign_in()
+        self.ai.write_private(self.ai.connection_file(), json.dumps({**old, "account": "docs@example.net"}))
+        self.ai.hold_earlier()
+        shown = self.said(self.ai.status).strip().splitlines()
+        self.assertEqual(len(shown), 1, shown)
+        self.assertIn("paused until you read the privacy notice", shown[0])
+        for field in ("account", "subject", "model", "destination", "host_id", "client_id"):
+            self.assertNotIn(old[field], shown[0])
+        self.assertNotIn("docs@example.net", shown[0])
+        self.assertEqual(self.said(self.ai.resume).strip(), shown[0])
+        self.assertIn(shown[0], self.connect("1", "")[1])
+        self.assertEqual(self.provider.seen, [])
+        self.assertFalse((self.home / "keychain-argv.log").exists())
+        self.said(self.ai.disconnect)
+        self.assertEqual((self.stored(), self.ai.connection(), self.ai.owned_file().exists()), ({}, None, False))
+        forms = [dict(urllib.parse.parse_qsl(body)) for path, _, body in self.provider.seen if path == "/revoke"]
+        self.assertEqual([(form["client_id"], form["token"]) for form in forms], [(old["client_id"], "r")])
+
+    def test_an_earlier_sign_in_is_left_alone_beside_another_service_until_asked(self):
+        self.earlier_sign_in()
+        code, output = self.connect("2", "y", "", "y", key="sk-scratch-key")
+        self.assertEqual(code, 0, output)
+        self.connect("")
+        self.assertEqual(self.keychain_reads("chatgpt-0123456789ab"), [])
+        self.assertEqual(self.revoked(), 0)
+        self.assertTrue(any("chatgpt-0123456789ab" in name for name in self.stored()))
+        self.provider.signer = Signer(self.home)
+        self.said(self.ai.disconnect)
+        self.assertEqual((self.stored(), self.revoked()), ({}, 1))
+
+    def test_a_request_an_earlier_version_already_started_stops_at_the_update(self):
+        old = self.earlier_sign_in()
+        self.assertEqual(self.ai.hold_earlier(), 0)
+        # 0.1.0 compares this id before it reads the token and again before it sends
+        self.assertNotEqual(self.ai.connection()["id"], old["id"])
+        with self.assertRaisesRegex(self.ai.Failed, "connection changed"):
+            self.ai.credential(old)
+        self.assertEqual(self.keychain_reads("chatgpt-0123456789ab"), [])
+
+    def test_an_earlier_registration_is_reused_after_another_service_was_chosen_first(self):
+        old = self.earlier_sign_in()
+        self.ai.hold_earlier()
+        self.connect("2", "y", "", "y", key="sk-scratch-key")
+        self.signed_in("1")
+        self.assertEqual(self.asked["client_id"], old["client_id"])
+        self.assertFalse([n for n in self.stored() if "0123456789ab" in n])
+
+    def test_reconnecting_an_earlier_sign_in_rejects_a_different_account(self):
+        self.earlier_sign_in()
+        self.ai.hold_earlier()
+        held, credentials = self.ai.connection(), self.stored()
+        self.provider.signer = Signer(self.home)
+        self.provider.subject = "user-2"
+        code, shown = self.connect_stopped("1", "y", "1", "1", "y", "", callback=self.browser())
+        self.assertEqual(code, 1, shown)
+        self.assertIn("1) Earlier sign-in\n", shown)
+        self.assertIn("not the account you chose", shown)
+        self.assertEqual((self.ai.connection(), self.stored()), (held, credentials))
+
+    def test_declining_the_test_signs_out_the_new_grant_but_keeps_the_earlier_one(self):
+        self.earlier_sign_in()
+        self.ai.hold_earlier()
+        credentials = self.stored()
+        self.provider.signer = Signer(self.home)
+
+        def revoked_tokens():
+            return [dict(urllib.parse.parse_qsl(body))["token"]
+                    for path, _, body in self.provider.seen if path == "/revoke"]
+
+        fresh_refresh = "refresh-1" * 100
+        for response in (200, 403):
+            with self.subTest(revocation_status=response):
+                self.provider.seen.clear()
+                self.provider.revoke_status = [response]
+                code, shown = self.connect("1", "y", "1", "1", "", callback=self.browser())
+                self.assertEqual(code, 1, shown)
+                self.assertIn("the test was not sent", shown)
+                self.assertNotIn("/v1/responses", [path for path, _, _ in self.provider.seen])
+                self.assertEqual(revoked_tokens(), [fresh_refresh])
+                self.assertEqual("did not confirm the sign-out" in shown, response == 403)
+                self.assertEqual(self.stored(), credentials)
+        self.said(self.ai.disconnect)
+        self.assertEqual(revoked_tokens(), [fresh_refresh, "r"])
+        self.assertEqual(self.stored(), {})
+
+    def test_next_connect_retries_removing_the_credential_an_accepted_sign_in_replaced(self):
+        old = self.earlier_sign_in()
+        self.ai.hold_earlier()
+        locked = self.home / "keychain-locked"
+        locked.touch()
+        shown = self.signed_in("1")
+        self.assertIn("Not removed yet", shown)
+        original_slot = f"panhue-chatgpt-{old['id']}-0"
+        self.assertIn(original_slot, self.stored())
+        replacement = self.ai.connection()
+        locked.unlink()
+        self.connect("")
+        self.assertNotIn(original_slot, self.stored())
+        self.assertEqual(self.ai.connection(), replacement)
+        self.assertEqual(self.revoked(), 0)
+
+    def test_next_connect_after_interrupted_acceptance_keeps_the_earlier_sign_in(self):
+        self.earlier_sign_in()
+        self.ai.hold_earlier()
+        credentials = self.stored()
+        with mock.patch.object(self.ai, "choose_account", side_effect=SystemExit(130)), \
+                self.assertRaises(SystemExit):
+            self.connect("1", "y")
+        self.connect("")
+        self.assertEqual(self.provider.seen, [])
+        self.assertEqual(self.stored(), credentials)
+
+    def test_an_interrupted_first_acceptance_keeps_the_earlier_registration(self):
+        old = self.earlier_sign_in()
+        self.ai.hold_earlier()
+        self.connect("2", "y", "", "y", key="sk-scratch-key")
+        with mock.patch.object(self.ai, "remember", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.connect("1", "y")
+        self.assertFalse(self.ai.state("ai-host-id").exists(), "Interrupted adoption cannot copy the old host ID")
+        self.connect("")
+        self.signed_in("1")
+        self.assertEqual(self.asked["client_id"], old["client_id"],
+                         "An interrupted acceptance must not lose the saved client ID")
+
+    def test_one_host_id_is_saved_before_sign_in_and_outlives_every_attempt(self):
+        self.provider.signer = Signer(self.home)
+        saved = self.home / ".local/state/panhue/ai-host-id"
+        sent = []
+
+        def watched(**changes):
+            visit = self.browser(**changes)
+
+            def open_page(url):
+                sent.append((saved.read_text().strip(), saved.stat().st_mode & 0o777))
+                visit(url)
+                sent.append(self.asked["ext_agent_host_id"])
+            return open_page
+
+        self.connect("1", "y", callback=watched(error="access_denied"))
+        self.ai = self.load_helper()
+        self.connect("1", "y", "1", "y", "", callback=watched())
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.ai.disconnect()
+        self.provider.subject = "user-2"
+        self.connect("1", "y", "2", "1", "y", callback=watched(client_id="oaiapp_2"))
+        first = sent[1]
+        self.assertRegex(first, r"^urn:uuid:[0-9a-f-]{36}$")
+        self.assertEqual(sent, [(first, 0o600), first] * 3)
+        self.assertNotIn("host_id", self.ai.connection())
+
+    def test_the_issued_registration_is_saved_before_the_exchange_without_tokens(self):
+        self.provider.signer = Signer(self.home)
+        self.provider.token_status, self.provider.token_code = 400, "invalid_grant"
+        at_exchange, reply = [], self.provider.reply
+
+        def watched(path, body):
+            if path == "/token":
+                at_exchange.append(json.loads(self.ai.accounts_file().read_text())["accounts"])
+            return reply(path, body)
+
+        self.provider.reply = watched
+        code, output = self.connect("1", "y", callback=self.browser())
+        self.assertEqual(code, 1, output)
+        self.assertEqual(at_exchange, [[{"client_id": "oaiapp_1"}]])
+        self.assertEqual(self.ai.accounts()["accounts"], [{"client_id": "oaiapp_1"}])
+        self.assertEqual(self.stored(), {})
+        self.provider.token_status = 200
+        output += self.signed_in("1")
+        self.assertEqual(self.asked["client_id"], "oaiapp_1")
+        self.assertNotIn("agent_name_hint", self.asked)
+        for text in (output, self.ai.accounts_file().read_text(), self.ai.connection_file().read_text()):
+            self.assertNotIn("access-1", text)
+            self.assertNotIn("refresh-1", text)
+        self.assertEqual(self.ai.accounts_file().stat().st_mode & 0o777, 0o600)
+
+    def test_accounts_are_picked_one_at_a_time_and_can_be_removed(self):
+        self.signed_in()
+        self.provider.subject = "user-2"
+        self.signed_in("2", client_id="oaiapp_2")
+        self.assertEqual(self.asked["client_id"], "dynamic_agent_client")
+        self.assertIn("/revoke", [path for path, _, _ in self.provider.seen])
+        self.assertEqual(self.ai.connection()["client_id"], "oaiapp_2")
+        self.provider.subject = "user-1"
+        output = self.signed_in("1")
+        self.assertIn("2) user-2 (connected now)", output)
+        self.assertEqual(self.asked["client_id"], "oaiapp_1")
+        self.assertEqual({item.rsplit("-", 1)[0] for item in self.stored()},
+                         {f"panhue-chatgpt-{self.ai.connection()['id']}"})
+        self.said(self.ai.remove_account, "1")
+        self.assertEqual((self.ai.connection(), self.stored()), (None, {}))
+        self.assertEqual([a["account"] for a in self.ai.accounts()["accounts"]], ["user-2"])
+
+    def test_a_sign_in_without_plan_use_is_kept_and_nothing_else_is_billed(self):
+        self.provider.signer = Signer(self.home)
+        granted, self.provider.scope = self.provider.scope, "openid profile email"
+        code, output = self.connect("1", "y", callback=self.browser())
+        self.assertEqual(code, 0, output)
+        self.assertIn("plan usage is off", output)
+        self.assertEqual((self.ai.connection()["provider"], self.ai.connection()["plan"]), ("chatgpt", False))
+        self.assertNotEqual(self.stored(), {})
+        self.assertEqual(self.title(), [])
+        self.assertNotIn("/v1/models", [path for path, _, _ in self.provider.seen])
+        self.assertIn("plan usage is off", self.said(self.ai.status))
+        self.assertNotIn("prompt", self.asked)
+        self.provider.scope = granted
+        output = self.signed_in("1")
+        self.assertIn("plan usage off; choosing it asks for permission again", output)
+        self.assertEqual(self.asked["prompt"], "consent")
+        self.assertEqual(self.title(), ["/v1/responses"])
+        self.signed_in("1")
+        self.assertNotIn("prompt", self.asked)
+
+    def test_a_working_connection_gives_way_to_a_plan_less_sign_in_only_on_yes(self):
+        self.provider.signer = Signer(self.home)
+        self.connect("2", "y", "", "y", key="sk-scratch-key")
+        before = (self.ai.connection(), self.stored())
+        self.provider.scope = "openid profile email offline_access"
+        code, output = self.connect("1", "y", "", callback=self.browser())
+        self.assertEqual(code, 1, output)
+        self.assertEqual((self.ai.connection(), self.stored()), before)
+        self.assertEqual(self.provider.seen[-1][0], "/revoke")
+        code, output = self.connect("1", "y", "1", "y", callback=self.browser())
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.ai.connection()["plan"], False)
+
+    def title_and_stop(self):
+        root = self.project("docs")
+
+        self.assertIn("Allowed.", self.wtitles("allow", "docs", cwd=root))
+        line = self.ai.projects_file().read_text().strip()
+        payload = f"{self.ai.connection()['id']}\n{line}\n\ngit status\n"
+
+        def run():
+            with mock.patch("sys.stdin", io.StringIO(payload)), contextlib.redirect_stdout(io.StringIO()) as output:
+                try:
+                    self.assertEqual(self.ai.title(), 0)
+                finally:
+                    signal.alarm(0)
+            return output.getvalue()
+
+        def stop():
+            self.assertIn("This project sends nothing now.", self.wtitles("forbid", cwd=root))
+
+        return run, stop
+
+    def test_withdrawal_during_credential_read_prevents_both_requests(self):
+        self.provider.expires = 30
+        self.signed_in()
+        run, stop = self.title_and_stop()
+        before = len(self.provider.seen)
+        get = self.ai.keychain_get
+
+        def when_read(name):
+            record = get(name)
+            stop()
+            return record
+
+        with mock.patch.object(self.ai, "keychain_get", when_read):
+            self.assertEqual(run(), "")
+        self.assertEqual([path for path, _, _ in self.provider.seen[before:]], [])
+
+    def test_refresh_dispatch_holds_the_stop_lock_but_releases_it_before_reply(self):
+        self.provider.expires = 30
+        self.signed_in()
+        run, stop = self.title_and_stop()
+        before = len(self.provider.seen)
+        lock = self.ai.state("ai-projects.lock")
+        request, response = http.client.HTTPConnection.request, http.client.HTTPConnection.getresponse
+
+        def sending(connection, method, path, *args, **kwargs):
+            if path == "/token":
+                probe = subprocess.run([sys.executable, "-c",
+                    "import fcntl, sys\nwith open(sys.argv[1], 'a') as stream:\n"
+                    "    try:\n        fcntl.lockf(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                    "    except BlockingIOError:\n        print('busy')\n", str(lock)],
+                    check=True, capture_output=True, text=True)
+                self.assertEqual(probe.stdout.strip(), "busy")
+            return request(connection, method, path, *args, **kwargs)
+
+        def answering(connection):
+            stop()
+            return response(connection)
+
+        with mock.patch.object(http.client.HTTPConnection, "request", sending), \
+                mock.patch.object(http.client.HTTPConnection, "getresponse", answering):
+            self.assertEqual(run(), "")
+        self.assertEqual([path for path, _, _ in self.provider.seen[before:]], ["/token"])
+
+    def test_a_refresh_that_no_longer_grants_plan_use_stops_requests(self):
+        self.provider.expires = 30
+        self.signed_in()
+        self.provider.scope = "openid profile email offline_access"
+        self.assertEqual(self.title(), ["/token"])
+        current = self.ai.connection()
+        self.assertEqual((current["plan"], "model" in current), (False, False))
+        self.assertEqual(self.ai.keychain_get(self.ai.credential_name(current))["refresh"], "refresh-2")
+        self.assertEqual(self.title(), [])
+        self.assertIn("plan usage is off", self.said(self.ai.status))
+        self.assertIs(self.ai.accounts()["accounts"][0]["plan"], False)
+
+    def test_a_lost_permission_holds_even_when_recording_it_is_cut_short(self):
+        self.provider.expires = 30
+        self.signed_in()
+        self.provider.scope = "openid profile email offline_access"
+        with mock.patch.object(self.ai, "turn_plan_off", side_effect=OSError), self.assertRaises(OSError):
+            self.title()
+        self.assertEqual(self.title(), [])
+        self.assertIs(self.ai.connection()["plan"], False)
+
+    def test_a_lost_permission_sends_not_even_a_refresh_after_a_restart(self):
+        self.provider.expires = 30
+        self.signed_in()
+        self.provider.scope = "openid profile email offline_access"
+        with mock.patch.object(self.ai, "turn_plan_off", side_effect=OSError), self.assertRaises(OSError):
+            self.title()
+        self.ai = self.load_helper()
+        # The reduced token has run out by now
+        with mock.patch.object(self.ai.time, "time", return_value=time.time() + 7200):
+            self.assertEqual(self.title(), [])
+        self.assertIs(self.ai.connection()["plan"], False)
+
+    def test_a_reply_for_a_replaced_sign_in_leaves_the_account_allowed(self):
+        self.signed_in()
+        old = self.ai.connection()
+        # It arrives while the new sign-in of the same account is being tested
+        self.provider.during_title = lambda: self.ai.turn_plan_off(old)
+        self.signed_in("1")
+        self.assertIs(self.ai.accounts()["accounts"][0]["plan"], True)
+        self.ai.turn_plan_off(old)
+        self.assertIs(self.ai.accounts()["accounts"][0]["plan"], True)
+
+    def test_a_permission_lost_by_the_new_sign_in_at_once_leaves_the_account_off(self):
+        self.signed_in()
+        old, real, pending = self.ai.connection()["id"], self.ai.permissions, [True]
+
+        @contextlib.contextmanager
+        def published(mode):
+            with real(mode) as lock:
+                yield lock
+            # Another pane acts as soon as the new connection can be seen and the lock is free
+            live = self.ai.connection()
+            if pending and live and live["id"] != old:
+                pending.pop()
+                self.ai.turn_plan_off(live)
+
+        with mock.patch.object(self.ai, "permissions", published):
+            self.signed_in("1")
+        self.assertIs(self.ai.accounts()["accounts"][0]["plan"], False)
+        self.signed_in("1")
+        self.assertEqual(self.asked["prompt"], "consent")
+
+    def test_other_services_do_not_depend_on_the_chatgpt_hold_file(self):
+        self.connect("2", "y", "", "y", key="sk-scratch-key")
+        hold = self.home / ".local/state/panhue/ai-paused"
+        hold.parent.mkdir(parents=True, exist_ok=True)
+        hold.write_text("cut off")
+        self.assertEqual(len(self.title()), 1)
+
+    def test_a_hold_waits_until_a_request_on_its_way_out_has_left(self):
+        self.signed_in()
+        code = ("import importlib.util, sys\n"
+                "spec = importlib.util.spec_from_file_location('helper', sys.argv[1])\n"
+                "helper = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(helper)\n"
+                "current = helper.connection()\n"
+                "print('ready', flush=True)\n"
+                "helper.note_failure(current, helper.Failed('limit', 429, "
+                "'subscription_sharing_usage_limit_exceeded'))\n")
+        # The lock a title holds from its last check until its request has left
+        with self.ai.permissions(fcntl.LOCK_SH):
+            other = subprocess.Popen([sys.executable, "-c", code, str(self.home / "helper/panhue_ai.py")],
+                                     stdout=subprocess.PIPE, text=True)
+            self.addCleanup(other.stdout.close)
+            self.addCleanup(other.kill)
+            self.assertEqual(other.stdout.readline(), "ready\n")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                other.wait(timeout=1)
+        self.assertEqual(other.wait(timeout=30), 0)
+        self.assertEqual(self.title(), [])
+
+    def test_a_usage_limit_or_refusal_pauses_requests_until_the_person_resumes(self):
+        self.signed_in()
+        for name, change, shown in (
+            ("limit", {"status": 429, "code": "subscription_sharing_usage_limit_exceeded"},
+             "Manage usage: https://chatgpt.com/settings/usage"),
+            ("limit in a stream", {"stream_code": "subscription_sharing_usage_limit_exceeded"},
+             "Usage limit reached"),
+            ("not eligible", {"status": 403, "code": "subscription_sharing_user_not_eligible"},
+             "not available for this account"),
+            ("refused", {"status": 403, "code": "chatpass_v2_scope_not_authorized"}, "refused the request"),
+            ("unsupported in a stream", {"stream_code": "subscription_sharing_unsupported_capability"},
+             "refused the request"),
+            ("no route in a stream", {"stream_code": "subscription_sharing_route_not_supported"},
+             "refused the request"),
+            ("a code of the service's own", {"status": 403, "code": "chatpass_v2_k3yshaped0value"},
+             "refused the request with HTTP 403"),
+        ):
+            with self.subTest(name):
+                vars(self.provider).update(change)
+                self.assertEqual(self.title(), ["/v1/responses"])
+                vars(self.provider).update(status=200, code="", stream_code="")
+                later = time.time() + 86400
+                with mock.patch.object(self.ai.time, "time", return_value=later):
+                    self.assertIn(shown, self.said(self.ai.status))
+                    self.assertNotIn("sk-secret", self.said(self.ai.status))
+                    self.assertNotIn("k3yshaped0value", self.said(self.ai.status))
+                self.assertEqual(self.title(), [])
+                self.said(self.ai.resume)
+                if name.startswith("limit"):
+                    self.assertEqual(self.title(), ["/v1/responses"])
+                else:
+                    # Asking again cannot change a refusal; only connecting again does
+                    self.assertEqual(self.title(), [])
+                    self.assertNotIn("Using ChatGPT plan", self.said(self.ai.status))
+                    self.signed_in("1")
+
+    def test_a_sign_in_refused_again_after_a_refresh_waits_for_a_new_connection(self):
+        for name, change in (("401", {"status": 401}),
+                             ("in a stream", {"stream_code": "subscription_sharing_invalid_user"})):
+            with self.subTest(name):
+                self.signed_in(*["1"] if self.ai.accounts()["accounts"] else [])
+                now = time.time()
+                vars(self.provider).update(change)
+                # The wait starts from the clock the request sees, so that is held still too
+                with mock.patch.object(self.ai.time, "time", return_value=now):
+                    self.assertEqual(self.title(), ["/v1/responses"])
+                with mock.patch.object(self.ai.time, "time", return_value=now + 61):
+                    self.assertEqual(self.title(), ["/token", "/v1/responses"])
+                vars(self.provider).update(status=200, stream_code="")
+                with mock.patch.object(self.ai.time, "time", return_value=now + 86400):
+                    self.assertEqual(self.title(), [])
+                    self.assertIn("sign in again", self.said(self.ai.status))
+                    self.said(self.ai.resume)
+                    self.assertEqual(self.title(), [])
+
+    def test_a_late_reply_from_another_pane_never_lifts_a_usage_limit(self):
+        self.signed_in()
+        current = self.ai.connection()
+        limit = self.ai.Failed("limit", 429, "subscription_sharing_usage_limit_exceeded")
+        self.provider.during_title = lambda: self.ai.note_failure(current, limit)
+        # This pane's request was already out and succeeds after the other met the limit
+        self.assertEqual(self.title(), ["/v1/responses"])
+        self.assertEqual(self.title(), [])
+        self.ai.note_failure(current, self.ai.Failed("down", 503))
+        with mock.patch.object(self.ai.time, "time", return_value=time.time() + 86400):
+            self.assertIn("Usage limit reached", self.said(self.ai.status))
+            self.assertEqual(self.title(), [])
+        self.said(self.ai.resume)
+        # Another pane's newer wait outlasts this pane's success
+        self.provider.during_title = lambda: self.ai.note_failure(current, self.ai.Failed("down", 503))
+        self.assertEqual(self.title(), ["/v1/responses"])
+        self.assertEqual(self.title(), [])
+        self.signed_in("1")
+        current = self.ai.connection()
+        # A limit met after the credential was read still stops the send
+        read = self.ai.credential
+
+        def overtaken(found, **options):
+            secret = read(found, **options)
+            self.ai.note_failure(found, limit)
+            return secret
+
+        with mock.patch.object(self.ai, "credential", overtaken):
+            self.assertEqual(self.title(), [])
+        self.said(self.ai.resume)
+        self.signed_in("1")
+        self.ai.note_failure(current, limit)
+        # The limit above was reported by a pane of the connection just replaced
+        self.assertEqual(self.title(), ["/v1/responses"])
+
+    def test_a_removal_that_fails_keeps_the_account_listed_until_it_succeeds(self):
+        for name in ("in use", "replaced"):
+            with self.subTest(name):
+                self.signed_in()
+                (self.home / "keychain-locked").write_text("")
+                if name == "replaced":
+                    self.connect("2", "y", "", "y", key="sk-scratch-key")
+                self.assertIn("Not removed", self.said(self.ai.remove_account, "1"))
+                self.assertEqual([a["client_id"] for a in self.ai.accounts()["accounts"]], ["oaiapp_1"])
+                (self.home / "keychain-locked").unlink()
+                other = self.ai.connection()
+                self.said(self.ai.remove_account, "1")
+                self.assertEqual(self.ai.accounts()["accounts"], [])
+                self.assertFalse([n for n in self.stored() if "chatgpt" in n])
+                if name == "replaced":
+                    self.assertEqual(self.ai.connection(), other)
+                    self.assertTrue(self.stored())
+
+    def test_removing_the_account_in_use_leaves_other_saved_sign_ins(self):
+        self.signed_in()
+        first = self.ai.connection()
+        self.provider.subject = "user-2"
+        (self.home / "keychain-locked").write_text("")
+        self.signed_in("2", client_id="oaiapp_2")
+        (self.home / "keychain-locked").unlink()
+        self.provider.seen.clear()
+        self.said(self.ai.remove_account, "2")
+        self.assertIsNone(self.ai.connection())
+        self.assertEqual({n.rsplit("-", 1)[0] for n in self.stored()}, {f"panhue-chatgpt-{first['id']}"})
+        self.assertEqual(self.revoked(), 1)
+        self.assertEqual([a["client_id"] for a in self.ai.accounts()["accounts"]], ["oaiapp_1"])
+        # A pane that was still working for the removed account records nothing new about it
+        self.ai.turn_plan_off({"client_id": "oaiapp_2", "id": "gone"})
+        self.assertEqual([a["client_id"] for a in self.ai.accounts()["accounts"]], ["oaiapp_1"])
+
+    def test_a_sign_out_openai_does_not_confirm_is_tried_again_then_reported(self):
+        self.ai.REVOKE_WAITS = (0, 0)
+        for name, statuses, calls, warned in (("passing", [503], 2, False), ("lasting", [503] * 3, 3, True),
+                                              ("refused", [400], 1, True)):
+            with self.subTest(name):
+                self.signed_in(*["1"] if self.ai.accounts()["accounts"] else [])
+                self.provider.seen.clear()
+                self.provider.revoke_status = list(statuses)
+                output = self.said(self.ai.disconnect)
+                self.assertEqual(self.revoked(), calls)
+                self.assertEqual("did not confirm the sign-out" in output, warned, output)
+        # A sign-in that is not kept is signed out too, and says when that was not confirmed
+        self.provider.revoke_status = [503] * 3
+        code, output = self.connect("1", "y", "1", "n", callback=self.browser())
+        self.assertEqual(code, 1, output)
+        self.assertIn("did not confirm the sign-out", output)
+
+    def test_the_one_fixed_sample_is_sent_only_after_a_yes(self):
+        self.provider.signer = Signer(self.home)
+        code, output = self.connect("1", "y", "1", "n", callback=self.browser())
+        self.assertEqual(code, 1, output)
+        self.assertNotIn("/v1/responses", [path for path, _, _ in self.provider.seen])
+        self.signed_in("1")
+        sent = [body for path, _, body in self.posts() if path == "/v1/responses"]
+        self.assertEqual([[item["content"][0]["text"] for item in body["input"]] for body in sent],
+                         [["Project: sample\nRecent actions: git status; pnpm test"]])
+
+    def test_a_passing_fault_keeps_the_sign_in_and_waits_longer_each_time(self):
+        self.signed_in()
+        stored, now = self.stored(), time.time()
+        self.provider.status, self.provider.code = 503, "subscription_sharing_usage_unavailable"
+        with mock.patch.object(self.ai.time, "time", return_value=now):
+            self.assertEqual(self.title(), ["/v1/responses"])
+        # Resume is for a usage limit; it does not cut a wait short
+        with mock.patch.object(self.ai.time, "time", return_value=now + 1):
+            self.assertIn("tries again later", self.said(self.ai.resume))
+            self.assertEqual(self.title(), [])
+        for wait, sends in ((59, []), (61, ["/v1/responses"]), (61 + 119, []), (61 + 121, ["/v1/responses"])):
+            with self.subTest(wait=wait), mock.patch.object(self.ai.time, "time", return_value=now + wait):
+                self.assertEqual(self.title(), sends)
+        self.assertEqual(self.stored(), stored)
+        with mock.patch.object(self.ai.time, "time", return_value=now + 600):
+            self.provider.status = 200
+            self.assertEqual(self.title(), ["/v1/responses"])
+        self.assertIn("Using ChatGPT plan", self.said(self.ai.status))
+
+    def test_only_a_confirmed_revocation_drops_the_tokens(self):
+        self.provider.expires = 30
+        self.signed_in()
+        stored = self.stored()
+        self.provider.token_status = 503
+        self.assertEqual(self.title(), ["/token"])
+        self.assertEqual(self.stored(), stored)
+        self.provider.token_status, self.provider.token_code = 400, "refresh_token_invalidated"
+        with mock.patch.object(self.ai.time, "time", return_value=time.time() + 120):
+            self.assertEqual(self.title(), ["/token"])
+        self.assertEqual(self.stored(), {})
+        self.assertIn("sign in again", self.said(self.ai.status))
+        self.assertEqual(self.ai.accounts()["accounts"][0]["client_id"], "oaiapp_1")
+
+    def test_the_plan_is_announced_once_and_shown_with_a_way_to_manage_it(self):
+        self.assertIn("You're using your ChatGPT plan", self.signed_in())
+        again = self.signed_in("1")
+        self.assertNotIn("You're using your ChatGPT plan", again)
+        self.assertIn("Using ChatGPT plan. Manage usage: https://chatgpt.com/settings/usage", again)
+        self.stub("open", 'echo "$@" > "$HOME/opened"')
+        self.said(self.ai.manage_usage)
+        self.assertEqual((self.home / "opened").read_text(), "https://chatgpt.com/settings/usage\n")
+        self.connect("2", "y", "", "y", key="sk-scratch-key")
+        self.assertNotIn("ChatGPT plan", self.said(self.ai.status))
+
+    def test_a_silent_browser_connection_cannot_hold_setup_past_its_deadline(self):
+        held = []
+
+        def stall(url):
+            redirect = urllib.parse.urlsplit(dict(urllib.parse.parse_qsl(
+                urllib.parse.urlsplit(url).query))["redirect_uri"])
+            held.append(socket.create_connection((redirect.hostname, redirect.port)))
+
+        started = time.monotonic()
+        with self.assertRaisesRegex(self.ai.Failed, "not finished in time"):
+            with mock.patch.object(self.ai, "open_page", stall):
+                self.ai.sign_in_chatgpt({}, wait=0.5)
+        held[0].close()
+        self.assertLess(time.monotonic() - started, 3)
+
+    def test_a_key_that_could_not_be_removed_is_reported_and_removed_next_time(self):
+        self.connect("2", "y", "", "y", key="sk-scratch-key")
+        (self.home / "keychain-locked").write_text("")
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(self.ai.disconnect(), 1)
+        self.assertIn("still saved", output.getvalue())
+        self.assertIsNone(self.ai.connection())
+        self.assertNotEqual(self.stored(), {})
+        (self.home / "keychain-locked").unlink()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.ai.disconnect(), 0)
+        self.assertEqual(self.stored(), {})
+
+    def test_an_assistant_or_a_window_that_shows_typing_never_takes_a_key(self):
+        def shows_typing(prompt):
+            warnings.warn("no terminal control", getpass.GetPassWarning)
+            return "sk-scratch-key"
+
+        with mock.patch.dict(os.environ, {"CLAUDECODE": "1"}):
+            code, output = self.connect()
+        self.assertEqual(code, 0, output)
+        self.assertIn("A Terminal window opened.", output)
+        script = (self.home / ".local/state/panhue/connect.command").read_text()
+        self.assertIn("-u CLAUDECODE", script)
+        self.assertIn(f"HOME={self.home} ", script)
+        self.assertIn("install --connect-window", script)
+        answers = ["2", "y"]
+        with mock.patch("builtins.input", lambda prompt="": answers.pop(0)), \
+                mock.patch("getpass.getpass", shows_typing), mock.patch("sys.stdin.isatty", lambda: True), \
+                contextlib.redirect_stdout(io.StringIO()) as shown:
+            self.assertEqual(self.ai.connect(), 1)
+        self.assertIn("cannot hide what you type", shown.getvalue())
+        self.assertEqual((self.provider.seen, self.stored(), self.ai.connection()), ([], {}, None))
+
+    def test_a_switch_cut_short_leaves_nothing_that_disconnect_cannot_remove(self):
+        self.connect("2", "y", "", "y", key="sk-scratch-key")
+        first = self.ai.connection()["id"]
+        with mock.patch.object(self.ai, "cleanup", side_effect=[([], False), OSError("cut short")]):
+            with self.assertRaises(OSError):
+                self.connect("2", "y", "", "y", key="sk-second-key")
+        self.assertNotEqual(self.ai.connection()["id"], first)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.ai.disconnect(), 0)
+        self.assertEqual(self.stored(), {})
+
+    def test_a_save_that_stops_part_way_leaves_no_part_removal_cannot_find(self):
+        (self.home / "keychain-refuses").write_text("-1")
+        with self.assertRaisesRegex(self.ai.Failed, "did not save"):
+            self.ai.keychain_set("scratch", {"key": "k" * 3000})
+        self.ai.keychain_delete("scratch")
+        self.assertEqual(self.stored(), {})
+
+    def test_an_unreadable_keychain_is_not_taken_for_an_empty_one(self):
+        self.connect("2", "y", "", "y", key="sk-scratch-key")
+        (self.home / "keychain-unreadable").write_text("")
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(self.ai.disconnect(), 1)
+        self.assertIn("still saved", output.getvalue())
+        self.assertNotEqual(self.stored(), {})
+
+    def test_an_unknown_program_owning_the_terminal_never_gets_the_questions(self):
+        self.owner("/usr/local/bin/some-new-agent")
+        code, output = self.connect()
+        self.assertEqual(code, 0, output)
+        self.assertIn("A Terminal window opened.", output)
+        with contextlib.redirect_stdout(io.StringIO()) as shown:
+            self.assertEqual(self.ai.window(), 2)
+        self.assertIn("asks nothing here", shown.getvalue())
+
+    # Intent for the next five: a connection an earlier build saved sends nothing here and
+    # can still be disconnected and replaced; a sign-out warns only when it was not confirmed
+
+    def test_a_saved_connection_to_a_left_out_service_sends_nothing_and_says_so(self):
+        for provider in ("gemini", "claude", "claude-login"):
+            with self.subTest(provider):
+                self.saved_by_earlier(provider)
+                (self.home / "keychain-argv.log").unlink(missing_ok=True)
+                self.assertEqual(self.title(), [])
+                with self.assertRaisesRegex(self.ai.Failed, "not part of this version"):
+                    self.ai.credential(self.ai.connection())
+                name = self.ai.NAMES[provider]
+                shown = self.said(self.ai.status).strip()
+                self.assertTrue(shown.startswith(f"{name} titles are not part of this version, so nothing is sent."),
+                                shown)
+                self.assertIn("--disconnect", shown)
+                for command in (self.ai.offer, self.ai.resume, self.ai.note):
+                    self.assertEqual(self.said(command).strip(), shown)
+                self.assertIn(shown, self.connect("")[1])
+                self.assertEqual(self.provider.seen, [])
+                self.assertFalse((self.home / "keychain-argv.log").exists())
+                self.said(self.ai.disconnect)
+                self.assertEqual((self.stored(), self.ai.connection(), self.ai.owned_file().exists()),
+                                 ({}, None, False))
+                self.assertEqual(list((self.home / ".config/panhue").glob("claude-*")), [])
+
+    def test_a_saved_workspace_sign_in_is_signed_out_without_the_persons_own_key(self):
+        folder = pathlib.Path(self.saved_by_earlier("claude-login")["folder"])
+        (self.home / "ant-logout-output").write_text(ANT_SIGNED_OUT)
+        shown = self.said(self.ai.disconnect)
+        # The person's own key would override the sign-in if it reached the tool
+        self.assertEqual((self.home / "ant.log").read_text(), "auth logout --profile panhue key=unset\n")
+        self.assertFalse(folder.exists())
+        self.assertNotIn("sign-out was not confirmed", shown)
+
+    def test_switching_from_a_saved_connection_removes_it_and_warns_only_when_unconfirmed(self):
+        for name, provider, printed, warned in (("key", "gemini", "", False),
+                                                ("confirmed", "claude-login", ANT_SIGNED_OUT, False),
+                                                ("refused", "claude-login", ANT_NOT_REVOKED, True)):
+            with self.subTest(name):
+                previous = self.saved_by_earlier(provider, ident=f"{name:0<12}")
+                (self.home / "ant-logout-output").write_text(printed)
+                code, output = self.connect("2", "y", "", "y", key="sk-scratch-key")
+                self.assertEqual(code, 0, output)
+                self.assertEqual("Claude workspace sign-out was not confirmed" in output, warned, output)
+                self.assertEqual("Claude Console" in output, warned, output)
+                self.assertEqual(self.ai.connection()["provider"], "openai")
+                self.assertFalse(pathlib.Path(previous.get("folder", self.home / "none")).exists())
+                self.assertFalse([item for item in self.stored() if previous["id"] in item])
+
+    def test_a_sign_in_without_plan_use_replaces_a_left_out_connection_without_asking_to_stop_it(self):
+        self.saved_by_earlier("gemini")
+        self.provider.signer = Signer(self.home)
+        self.provider.scope = "openid profile email offline_access"
+        code, output = self.connect("1", "y", callback=self.browser())
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.ai.connection()["provider"], "chatgpt")
+        self.assertFalse([item for item in self.stored() if "gemini" in item])
+
+    def test_without_anthropics_tool_a_saved_sign_in_is_removed_here_and_reported(self):
+        folder = pathlib.Path(self.saved_by_earlier("claude-login")["folder"])
+        (self.home / "bin/ant").unlink()
+        self.assertIn("sign-out was not confirmed", self.said(self.ai.disconnect))
+        self.assertFalse(folder.exists())
+
+    def test_a_failed_or_declined_change_keeps_the_working_connection(self):
+        self.connect("2", "y", "", "y", key="sk-scratch-key")
+        before = (self.ai.connection(), self.stored())
+        for status, last, expected in ((401, "y", "was not accepted (HTTP 401)"), (302, "y", "HTTP 302"),
+                                       (200, "n", "the test was not sent")):
+            with self.subTest(status=status, send=last):
+                self.provider.status, self.provider.seen[:] = status, []
+                code, output = self.connect("2", "y", "", last, key="sk-second-key")
+                self.assertEqual(code, 1, output)
+                self.assertIn(expected, output)
+                # The reply body can repeat a key, so it is never shown
+                self.assertNotIn("sk-secret", output)
+                self.assertNotIn("/elsewhere", [p for p, _, _ in self.provider.seen])
+                self.assertEqual((self.ai.connection(), self.stored()), before)
+
+    def test_twelve_requests_are_allowed_in_ten_minutes(self):
+        self.assertEqual([self.ai.within_limit() for _ in range(13)], [True] * 12 + [False])
+        later = time.time() + 601
+        with mock.patch.object(self.ai.time, "time", return_value=later):
+            self.assertTrue(self.ai.within_limit())
+
+    def test_a_reply_cannot_put_codes_or_an_essay_in_the_title(self):
+        self.assertEqual(self.ai.clean('"Docs\x1b]2;owned\x07 build"\nMore text'), "Docs]2;owned build")
+        self.assertEqual(self.ai.clean("word " * 40), "word word word word word word")
+
+
+class AiTitles(WithProvider):
+    """Requirement: local title at once, only approved labels leave, bounded requests,
+    and a reply reaches only the pane that asked while it still describes it."""
+
+    def setUp(self):
+        super().setUp()
+        download = self.home / "download"
+        for folder in ("core", "rules", "ai"):
+            shutil.copytree(REPO / folder, download / folder)
+        self.redirect_helper(download / "ai/panhue_ai.py")
+        self.stub("make", "exit 0")
+        self.zshrc(f'source "{download}/core/panhue.zsh"\n')
+        self.connection = self.home / ".config/panhue/ai.json"
+        self.connection.parent.mkdir(parents=True)
+        self.connect_as("first")
+        # "1." marks a keychain value stored in one part
+        item = base64.b64encode(json.dumps({"key": "sk-scratch-key"}).encode()).decode()
+        (self.home / "keychain.json").write_text(json.dumps(
+            {f"panhue-openai-{name}-0": f"1.{item}" for name in ("first", "second")}))
+        self.docs, self.web, self.work = (self.project(n) for n in ("docs", "web-app", "client-work"))
+        self.git("checkout", "-q", "-b", "acme-launch", cwd=self.docs)
+
+    FIVE = ("git status", "pnpm build --token hunter2", "git diff secret/path.txt", "make test", "git log")
+
+    def connect_as(self, ident):
+        self.connection.write_text(json.dumps({
+            "provider": "openai", "model": "gpt-6-luna", "id": ident,
+            "destination": self.provider.url + "/v1/responses"}))
+
+    def allow(self, pane, command="allow", answer="y"):
+        os.write(pane.fd, f"wtitles {command}\r".encode())
+        preview = pane.read_until(b"[y/N] ")
+        return preview + pane.run(answer)
+
+    def allowed_pane(self, root, label=""):
+        pane = self.shell(cwd=root)
+        self.assertIn("Allowed.", self.allow(pane, f"allow {label}"))
+        return pane
+
+    def sent(self):
+        return [json.loads(body)["input"][0]["content"][0]["text"] for _, _, body in self.provider.seen]
+
+    def await_title(self, pane, text):
+        return pane.read_until(f"{text}\x07".encode(), timeout=15)
+
+    def assert_nothing_sent(self, pane):
+        """A request leaves in the background, so look only once the pane has none out."""
+        deadline = time.monotonic() + 15
+        output = ""
+        while "waiting=0." not in output:
+            self.assertLess(time.monotonic(), deadline, output)
+            output = pane.run("print waiting=$_panhue_ai_fd.")
+        self.assertEqual(self.provider.seen, [])
+
+    def answered(self, pane):
+        """Waits for the request's result, then returns what two later prompts wrote.
+        "clear" leaves the title's last action alone, so it cannot outdate a reply itself."""
+        result = self.home / ".local/state/panhue/ai-last"
+        deadline = time.monotonic() + 15
+        while not result.exists():
+            self.assertLess(time.monotonic(), deadline)
+            select.select([], [], [], 0.05)
+        return pane.run("clear") + pane.run("clear")
+
+    def test_five_allowed_actions_send_labels_only_and_replace_only_the_action(self):
+        pane = self.allowed_pane(self.docs, "docs")
+        self.allow(pane, "branch release")
+        for command in self.FIVE[:4]:
+            pane.run(command)
+        self.assert_nothing_sent(pane)
+        local = titles(pane.run(self.FIVE[4]))[-1]
+        self.assertTrue(local.endswith("docs · git log"), local)
+        shown = titles(self.await_title(pane, self.provider.title))[-1]
+        self.assertEqual(shown, local.replace("git log", self.provider.title))
+        self.assertEqual(self.sent(), ["Project: docs\nBranch: release\n"
+                                       "Recent actions: git status; pnpm build; git diff; make test; git log"])
+        self.assertEqual(title_text(pane.run("git push")), "docs · git push")
+        # A second batch within a minute of the first waits
+        for command in self.FIVE:
+            pane.run(command)
+        self.assertEqual(len(self.provider.seen), 1)
+
+    def test_nothing_leaves_an_unallowed_folder_or_an_unknown_command(self):
+        pane = self.shell(cwd=self.work)
+        for command in self.FIVE:
+            pane.run(command)
+        self.assert_nothing_sent(pane)
+        pane.run(f"cd {self.docs}")
+        self.allow(pane, "allow docs")
+        self.stub("deploy-acme", "exit 0")
+        pane.run("rehash")
+        for command in ("deploy-acme", "ssh-add client.key", "git status", "git status", "git status", "git status"):
+            pane.run(command)
+        self.assert_nothing_sent(pane)
+        pane.run("git pull")
+        self.await_title(pane, self.provider.title)
+        self.assertEqual(self.sent(), ["Project: docs\nRecent actions: git status; git status; git status; "
+                                       "git status; git pull"])
+
+    def test_moving_to_another_allowed_project_asks_and_opening_a_pane_does_not(self):
+        self.allowed_pane(self.web, "web app")
+        pane = self.shell(cwd=self.docs)
+        self.allow(pane, "allow docs")
+        pane.run(f"cd {self.work}")
+        pane.run(f"cd {self.home}")
+        self.assert_nothing_sent(pane)
+        pane.run(f"cd {self.web}")
+        self.await_title(pane, self.provider.title)
+        self.assertEqual(self.sent(), ["Project: web app\nRecent actions: none yet"])
+
+    def test_a_reply_that_no_longer_fits_the_pane_is_dropped(self):
+        self.provider.delay = 2
+        pane = self.allowed_pane(self.docs, "docs")
+        other = self.allowed_pane(self.web, "web")
+        for command in self.FIVE:
+            pane.run(command)
+        # The prompt stays usable while the request is out, and this newer action outdates it
+        self.assertEqual(title_text(pane.run("git push")), "docs · git push")
+        later = self.answered(pane)
+        self.assertEqual(title_text(later), "docs · git push")
+        self.assertEqual(len(self.provider.seen), 1)
+        self.assertNotIn(self.provider.title, later + other.run("clear"))
+
+    def test_a_reply_waits_for_the_prompt_instead_of_writing_over_a_command(self):
+        self.provider.delay = 1
+        self.stub("cat", "echo BUSY; sleep 3; echo DONE")
+        pane = self.allowed_pane(self.docs, "docs")
+        for command in self.FIVE:
+            pane.run(command)
+        os.write(pane.fd, b"clear; sleep 3; echo QUIET-DONE\r")
+        during = pane.read_until(b"QUIET-DONE\r\n")
+        self.assertNotIn(self.provider.title, during)
+
+    def test_a_failed_request_keeps_the_local_title_and_is_not_retried(self):
+        self.provider.status = 500
+        pane = self.allowed_pane(self.docs, "docs")
+        for command in self.FIVE:
+            pane.run(command)
+        self.assertEqual(title_text(self.answered(pane)), "docs · git log")
+        self.assertEqual(len(self.provider.seen), 1)
+        self.assertIn("failed, the service failed (HTTP 500)", (self.home / ".local/state/panhue/ai-last").read_text())
+
+    def test_a_pane_that_ran_claude_stays_local(self):
+        pane = self.allowed_pane(self.docs, "docs")
+        pane.run("claude")
+        for command in self.FIVE + self.FIVE:
+            pane.run(command)
+        self.assert_nothing_sent(pane)
+
+    def test_a_disconnected_or_forbidden_project_sends_nothing(self):
+        pane = self.allowed_pane(self.docs, "docs")
+        for command in self.FIVE[:4]:
+            pane.run(command)
+        pane.run("wtitles forbid")
+        for command in self.FIVE:
+            pane.run(command)
+        self.assert_nothing_sent(pane)
+        self.allow(pane, "allow docs")
+        self.connection.unlink()
+        for command in self.FIVE:
+            pane.run(command)
+        self.assert_nothing_sent(pane)
+
+
+    def test_allowing_shows_what_would_leave_and_where_before_saving_it(self):
+        pane = self.shell(cwd=self.work)
+        shown = self.allow(pane, "allow", answer="n")
+        self.assertIn('project "client-work"', shown)
+        self.assertIn(self.provider.url + "/v1/responses", shown)
+        self.assertIn("Nothing changed.", shown)
+        for command in self.FIVE:
+            pane.run(command)
+        self.assert_nothing_sent(pane)
+
+    def test_wtitles_says_how_a_chatgpt_connection_stands(self):
+        # PAN-47: the plan indicator and Manage usage, adapted to the terminal
+        record = {"provider": "chatgpt", "id": "first", "client_id": "oaiapp_1", "model": "gpt-6-luna",
+                  "destination": self.provider.url + "/v1/responses"}
+        self.connection.write_text(json.dumps(record))
+        pane = self.shell(cwd=self.docs)
+        self.assertIn("paused until you read the privacy notice", pane.run("wtitles"))
+        accepted = {("address" if k == "destination" else k): v for k, v in record.items()}
+        self.connection.write_text(json.dumps({**accepted, "notice": NOTICE}))
+        shown = self.allow(pane, "allow docs")
+        self.assertIn("Each request uses your ChatGPT plan.", shown)
+        self.assertIn("Using ChatGPT plan. Manage usage: https://chatgpt.com/settings/usage", pane.run("wtitles"))
+        without = {k: record[k] for k in ("provider", "id", "client_id")}
+        self.connection.write_text(json.dumps({**without, "notice": NOTICE, "plan": False}))
+        self.assertIn("plan usage is off", pane.run("wtitles"))
+
+    def test_a_new_connection_needs_permission_again(self):
+        pane = self.allowed_pane(self.docs, "docs")
+        for command in self.FIVE[:4]:
+            pane.run(command)
+        self.connect_as("second")
+        for command in self.FIVE:
+            pane.run(command)
+        self.assert_nothing_sent(pane)
+        self.assertIn("sends nothing", pane.run("wtitles"))
+
+    def test_forbidding_in_one_pane_takes_back_what_another_holds(self):
+        pane = self.allowed_pane(self.docs, "docs")
+        other = self.shell(cwd=self.docs)
+        for command in self.FIVE:
+            pane.run(command)
+        self.await_title(pane, self.provider.title)
+        other.run("wtitles forbid")
+        self.assertEqual(title_text(pane.run("clear")), "docs · git log")
+
+    def test_a_reply_for_a_permission_taken_back_and_given_again_is_dropped(self):
+        self.provider.delay = 2
+        pane = self.allowed_pane(self.docs, "docs")
+        other = self.shell(cwd=self.docs)
+        for command in self.FIVE:
+            pane.run(command)
+        # The request has to be with the service, or the helper simply never sends it
+        deadline = time.monotonic() + 15
+        while not self.provider.seen:
+            self.assertLess(time.monotonic(), deadline)
+            select.select([], [], [], 0.05)
+        other.run("wtitles forbid")
+        self.allow(other, "allow docs")
+        self.assertNotIn(self.provider.title, self.answered(pane))
+
+    def test_claude_anywhere_in_a_line_keeps_the_pane_local(self):
+        pane = self.allowed_pane(self.docs, "docs")
+        pane.run("claude; echo done")
+        for command in self.FIVE:
+            pane.run(command)
+        self.assert_nothing_sent(pane)
+        # Stand-ins, so that no package is fetched and macOS needs no timeout tool
+        stubs = "timeout() { :; }; npx() { :; }"
+        for line in ("if true; then claude; fi", "echo $(claude -p hi)", "echo x | xargs -n 1 claude",
+                     "bash -c 'claude -p hi'", "eval 'true && claude'", "timeout -s INT 10 claude",
+                     "npx -y @anthropic-ai/claude-code", "env -S 'claude -p hi'", "env -iS'claude'"):
+            with self.subTest(line):
+                other = self.shell(cwd=self.docs)
+                other.run(stubs)
+                other.run(line)
+                for command in self.FIVE:
+                    other.run(command)
+                self.assert_nothing_sent(other)
+
+    def test_only_mentioning_claude_does_not_keep_a_pane_local(self):
+        pane = self.allowed_pane(self.docs, "docs")
+        pane.run("echo claude; cat claude.md")
+        pane.run("echo '$(claude)'")
+        pane.run("bash -c 'echo claude'")
+        pane.run("echo x | xargs grep claude")
+        pane.run("env -S 'echo claude'")
+        for command in self.FIVE:
+            pane.run(command)
+        self.await_title(pane, self.provider.title)
+
+    def test_git_pointed_elsewhere_by_the_environment_is_not_sent(self):
+        pane = self.allowed_pane(self.docs, "docs")
+        pane.run(f"export GIT_DIR={self.work}/.git")
+        for command in self.FIVE:
+            pane.run(command)
+        self.assert_nothing_sent(pane)
+
+    def test_a_stop_cannot_return_while_a_request_is_still_on_its_way_out(self):
+        helper = self.home / "helper/panhue_ai.py"
+        helper.parent.mkdir()
+        shutil.copy(REPO / "ai/panhue_ai.py", helper)
+        self.redirect_helper(helper)
+        spec = importlib.util.spec_from_file_location("panhue_ai_dispatch", helper)
+        ai = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ai)
+        lock = self.home / ".local/state/panhue/ai-projects.lock"
+        probe = ("import fcntl, sys\n"
+                 "stream = open(sys.argv[1], 'a')\n"
+                 "fcntl.lockf(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)\n")
+
+        def stop_would_wait():
+            return subprocess.run(["/usr/bin/python3", "-c", probe, str(lock)], capture_output=True).returncode != 0
+
+        line = "project\t/x\tdocs\tfirst\t1"
+        (self.home / ".config/panhue/ai-projects").write_text(line + "\n")
+        held = []
+        real_request, real_response = http.client.HTTPConnection.request, http.client.HTTPConnection.getresponse
+
+        def request(connection, *args, **kwargs):
+            held.append(("leaving", stop_would_wait()))
+            return real_request(connection, *args, **kwargs)
+
+        def response(connection):
+            reply = real_response(connection)
+            held.append(("answered", stop_would_wait()))
+            return reply
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}), \
+                mock.patch("sys.stdin", io.StringIO(f"first\n{line}\n\ngit status\n")), \
+                mock.patch.object(http.client.HTTPConnection, "request", request), \
+                mock.patch.object(http.client.HTTPConnection, "getresponse", response), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            try:
+                ai.title()
+            finally:
+                signal.alarm(0)
+        self.assertEqual(output.getvalue().strip(), self.provider.title)
+        self.assertEqual(held, [("leaving", True), ("answered", False)])
+
+    def test_a_command_that_may_run_in_another_checkout_is_not_sent(self):
+        pane = self.allowed_pane(self.docs, "docs")
+        for command in (f"cd {self.work} && git status; cd {self.docs}", f"git -C {self.work} status",
+                        f"(cd {self.work}; git log)", "git status ../client-work", "git status && echo done"):
+            self.assertIn("git", title_text(pane.run(command)))
+        for command in self.FIVE[:4]:
+            pane.run(command)
+        self.assert_nothing_sent(pane)
+
+    def test_checkout_files_that_are_not_files_do_not_hold_up_the_prompt(self):
+        pane = self.allowed_pane(self.docs, "docs")
+        (self.docs / ".git/HEAD").unlink()
+        os.mkfifo(self.docs / ".git/HEAD")
+        self.assertIn("status=ok.", pane.run("print status=ok."))
+
+    def test_a_service_that_does_not_answer_keeps_the_local_title(self):
+        self.provider.delay = 17
+        pane = self.allowed_pane(self.docs, "docs")
+        for command in self.FIVE:
+            pane.run(command)
+        result = self.home / ".local/state/panhue/ai-last"
+        deadline = time.monotonic() + 30
+        while not result.exists():
+            self.assertLess(time.monotonic(), deadline)
+            select.select([], [], [], 0.1)
+        self.assertIn("failed, the service could not be reached", result.read_text())
+        self.assertEqual(title_text(pane.run("clear")), "docs · git log")
+
+
+class AiInstall(WithProvider):
+    """Requirement: the same installer connects, reports, disconnects and undoes."""
+
+    def test_installing_at_a_terminal_connects_once_and_a_reinstall_sends_no_second_test(self):
+        def install(*answers):
+            return self.at_a_terminal([str(self.download / "install")], *answers)
+
+        output = install((b"press Return to skip: ", b"2\r"), (b"enter a key? [y/N] ", b"y\r"),
+                         (b"then press Return: ", b"sk-scratch-key\r"), (b"]: ", b"\r"),
+                         (b"Send it now? [y/N] ", b"y\r"))
+        self.assertIn("Connected.", output)
+        self.assertNotIn("sk-scratch-key", output)
+        self.assertIn("Installed.", install())
+        self.assertEqual(len(self.provider.seen), 1)
+
+    def setUp(self):
+        super().setUp()
+        self.download = self.home / "download"
+        for folder in ("core", "rules", "ai"):
+            shutil.copytree(REPO / folder, self.download / folder)
+        for name in ("install", "README.md", "PRIVACY.md"):
+            shutil.copy(REPO / name, self.download / name)
+        self.redirect_helper(self.download / "ai/panhue_ai.py")
+        (self.home / ".zshrc").write_text("export KEEP=1\n")
+        self.installed = self.home / ".local/share/panhue/install"
+
+    def at_a_terminal(self, command, *answers, home=None, code=0):
+        """Runs a command with a terminal, typing each answer once its question shows."""
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execve(command[0], command, {"HOME": str(home or self.home), "PATH": "/usr/bin:/bin", "TERM": "xterm"})
+        shown = b""
+        answers = list(answers)
+        deadline = time.monotonic() + 60
+        while True:
+            self.assertLess(time.monotonic(), deadline, shown)
+            if answers and shown.endswith(answers[0][0]):
+                os.write(fd, answers.pop(0)[1])
+                shown += b"\n"
+            if select.select([fd], [], [], 0.1)[0]:
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                shown += chunk
+        os.close(fd)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), code, shown)
+        self.assertEqual(answers, [], shown)
+        return shown.decode("utf-8", "replace")
+
+    def install(self, *args, script=None, code=0, env=None):
+        result = subprocess.run([str(script or self.download / "install"), *args], capture_output=True, text=True,
+                                env={"HOME": str(self.home), "PATH": "/usr/bin:/bin", **(env or {})},
+                                stdin=subprocess.DEVNULL)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def test_the_window_it_opens_connects_the_installation_it_came_from(self):
+        self.install()
+        self.install("--connect", script=self.installed)
+        script = self.home / ".local/state/panhue/connect.command"
+        other = self.home / "another-home"
+        other.mkdir()
+        output = self.at_a_terminal([str(script)], (b"press Return to skip: ", b"2\r"),
+                                    (b"enter a key? [y/N] ", b"y\r"), (b"then press Return: ", b"sk-scratch-key\r"),
+                                    (b"]: ", b"\r"), (b"Send it now? [y/N] ", b"y\r"), home=other)
+        self.assertIn("Connected.", output)
+        self.assertTrue((self.home / ".config/panhue/ai.json").exists())
+        self.assertEqual(list(other.iterdir()), [])
+
+    def test_a_window_still_waiting_after_undo_connects_nothing(self):
+        self.install()
+        self.install("--connect", script=self.installed)
+        script = self.home / ".local/state/panhue/connect.command"
+        launcher = script.read_text()
+        self.install("--uninstall", script=self.installed)
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text(launcher)
+        script.chmod(0o700)
+        result = subprocess.run([str(script)], capture_output=True, stdin=subprocess.DEVNULL,
+                                env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.home / ".config/panhue/ai.json").exists())
+
+    def test_an_assistant_install_skips_connecting_and_hands_off_when_asked(self):
+        output = self.install()
+        self.assertIn("Optional AI titles are off.", output)
+        self.assertFalse((self.home / ".local/state/panhue/connect.command").exists())
+        self.assertIn("A Terminal window opened.", self.install("--connect", script=self.installed))
+        self.assertIn("not connected", self.install("--status", script=self.installed))
+        self.assertEqual(self.provider.seen, [])
+
+    def test_claude_logout_warning_distinguishes_local_disconnect_and_uninstall_from_sign_out(self):
+        self.install()
+        config = self.home / ".config/panhue"
+        active = config / "ai.json"
+        printed = self.home / "ant-logout-output"
+        ident = "0123456789ab"
+        folder = config / f"claude-{ident}"
+        record = {"provider": "claude-login", "id": ident, "folder": str(folder),
+                  "ant": str(self.home / "bin/ant"), "model": "claude-haiku-5-5",
+                  "destination": self.provider.url + "/v1/messages"}
+        for command, unconfirmed in (("--disconnect", False), ("--disconnect", True), ("--uninstall", False),
+                                     ("--uninstall", True)):
+            with self.subTest(command=command, unconfirmed=unconfirmed):
+                if not self.installed.exists():
+                    self.install()
+                (folder / "credentials").mkdir(parents=True)
+                (folder / "credentials/panhue.json").write_text("{}")
+                active.write_text(json.dumps(record))
+                printed.write_text(ANT_NOT_REVOKED if unconfirmed else ANT_SIGNED_OUT)
+
+                output = self.install(command, script=self.installed)
+
+                self.assertFalse(folder.exists())
+                self.assertFalse(active.exists())
+                if command == "--uninstall":
+                    self.assertIn("Panhue is removed.", output)
+                    self.assertFalse(self.installed.exists())
+                if unconfirmed:
+                    self.assertIn("Claude workspace sign-out was not confirmed", output)
+                    self.assertIn("Claude Console", output)
+                    self.assertIn("Get help", output)
+                    self.assertIn("ask Anthropic Support to revoke", output)
+                    self.assertNotIn("HTTP 500", output)
+                    self.assertIn("Disconnected on this Mac.", output)
+                else:
+                    self.assertNotIn("sign-out was not confirmed", output)
+
+    def test_an_update_stops_an_open_0_1_0_pane_sending_to_a_left_out_service(self):
+        # Intent: a saved connection to a left-out service sends nothing and can still be removed
+        self.install_first_release()
+        earlier = (self.home / ".local/share/panhue/current").resolve()
+
+        def open_pane_reads_a_connection():
+            shell = 'source "$1/core/ai.zsh"; _panhue_ai_connection'
+            return subprocess.run(["/bin/zsh", "-fc", shell, "zsh", str(earlier)],
+                                  env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"}).returncode == 0
+
+        for provider in ("gemini", "claude-login"):
+            with self.subTest(provider):
+                record = self.saved_by_earlier(provider)
+                stored = self.stored()
+                self.assertTrue(open_pane_reads_a_connection())
+                self.assertIn("titles are not part of this version", self.install())
+                self.assertFalse(open_pane_reads_a_connection())
+                kept = {key: value for key, value in record.items() if key not in ("model", "destination")}
+                self.assertEqual(json.loads((self.home / ".config/panhue/ai.json").read_text()), kept)
+                self.assertEqual(self.stored(), stored)
+                current = self.installed.parent / "current"
+                self.assertIn("titles are not part of this version", self.wtitles(source=current))
+                self.install("--disconnect", script=self.installed)
+                self.assertEqual(self.stored(), {})
+                self.assertEqual(list((self.home / ".config/panhue").glob("claude-*")), [])
+        self.assertEqual(self.provider.seen, [])
+
+    def legacy_chatgpt(self):
+        record = {"provider": "chatgpt", "id": "0123456789ab", "client_id": "oaiapp_1", "model": "gpt-6-luna",
+                  "destination": self.provider.url + "/v1/responses", "account": "docs@example.net", "subject": "user-1",
+                  "host_id": "urn:uuid:11111111-2222-4333-8444-555555555555"}
+        credential = {"access": "access-1", "refresh": "refresh-1", "expires": 0, "subject": "user-1"}
+        token = base64.b64encode(json.dumps(credential).encode()).decode()
+        (self.home / "keychain.json").write_text(json.dumps({"panhue-chatgpt-0123456789ab-0": f"1.{token}"}))
+        return record, credential["refresh"]
+
+    def test_an_update_keeps_only_the_details_needed_to_remove_an_earlier_chatgpt_sign_in(self):
+        config = self.home / ".config/panhue"
+        config.mkdir(parents=True)
+        old, _ = self.legacy_chatgpt()
+        removal = {key: old[key] for key in ("provider", "id", "client_id")}
+        stored = self.stored()
+        for already_held in (False, True):
+            with self.subTest(already_held=already_held):
+                active = config / "ai.json"
+                owned = config / "ai-owned.json"
+                owned.unlink(missing_ok=True)
+                if already_held:
+                    owned.write_text(json.dumps([old]))
+                    active.write_text(json.dumps({**{k: v for k, v in old.items() if k != "destination"},
+                                                  "id": "fedcba987654"}))
+                else:
+                    active.write_text(json.dumps(old))
+                self.install()
+                held = json.loads(active.read_text())
+                self.assertNotEqual(held["id"], removal["id"])
+                self.assertEqual(held, {**removal, "id": held["id"]})
+                records = json.loads(owned.read_text())
+                self.assertIn(removal, records)
+                for record in records:
+                    self.assertEqual(record, {**removal, "id": record["id"]})
+                shown = self.install("--status", script=self.installed).strip()
+                self.assertIn("paused until you read the privacy notice", shown)
+                self.assertNotIn(old["account"], shown)
+                self.assertNotIn(old["model"], shown)
+                self.assertEqual(self.wtitles(source=self.installed.parent / "current").strip(), shown)
+                self.assertEqual(self.stored(), stored)
+                self.assertEqual(self.provider.seen, [])
+                self.assertFalse((self.home / "keychain-argv.log").exists())
+
+    def test_an_update_reduces_a_legacy_sign_in_only_in_the_cleanup_list(self):
+        config = self.home / ".config/panhue"
+        config.mkdir(parents=True)
+        active = config / "ai.json"
+        owned = config / "ai-owned.json"
+        log = self.home / "keychain-argv.log"
+        key = {"provider": "openai", "id": "fedcba987654", "model": "gpt-6-luna",
+               "destination": self.provider.url + "/v1/responses"}
+        for other_service in (False, True):
+            with self.subTest(other_service=other_service):
+                self.provider.seen.clear()
+                log.unlink(missing_ok=True)
+                old, refresh = self.legacy_chatgpt()
+                other = [key] if other_service else []
+                owned.write_text(json.dumps([old, *other]))
+                if other_service:
+                    active.write_text(json.dumps(key))
+                self.install()
+                removal = {key: old[key] for key in ("provider", "id", "client_id")}
+                self.assertEqual(json.loads(owned.read_text()), [removal, *other])
+                self.assertEqual(json.loads(active.read_text()) if active.exists() else None,
+                                 key if other_service else None)
+                self.assertFalse(log.exists())
+                self.assertEqual(self.provider.seen, [])
+                self.disconnects_earlier_chatgpt(old, refresh)
+
+    def test_updating_without_developer_tools_only_refuses_the_earlier_chatgpt_record(self):
+        self.install()
+        config = self.home / ".config/panhue"
+        current = self.installed.parent / "current"
+        active, owned = config / "ai.json", config / "ai-owned.json"
+        script = self.download / "install"
+        script.write_text(script.read_text().replace("/usr/bin/xcode-select -p", "/usr/bin/false"))
+        old, _ = self.legacy_chatgpt()
+        accepted = {"provider": "chatgpt", "id": "fedcba987654", "notice": NOTICE, "client_id": "oaiapp_2",
+                    "account": "dev@example.net", "subject": "user-2", "model": "gpt-6-luna",
+                    "address": self.provider.url + "/v1/responses"}
+        active.write_text(json.dumps(accepted))
+        owned.write_text(json.dumps([accepted]))
+        self.assertIn("Installed.", self.install())
+        before = current.readlink()
+        self.assertEqual(json.loads(active.read_text()), accepted)
+        for active_sign_in in (False, True):
+            with self.subTest(active_sign_in=active_sign_in):
+                if not active_sign_in:
+                    active.unlink()
+                else:
+                    active.write_text(json.dumps(accepted))
+                kept = [accepted, old] if active_sign_in else [old]
+                owned.write_text(json.dumps(kept))
+                shown = self.install(code=1)
+                self.assertIn("can be paused only with Apple's developer tools", shown)
+                self.assertEqual(current.readlink(), before)
+                self.assertEqual(json.loads(owned.read_text()), kept)
+        self.assertEqual(self.provider.seen, [])
+        self.assertFalse((self.home / "keychain-argv.log").exists())
+
+    def disconnects_earlier_chatgpt(self, old, refresh):
+        self.install("--disconnect", script=self.installed)
+        forms = [dict(urllib.parse.parse_qsl(body)) for path, _, body in self.provider.seen if path == "/revoke"]
+        self.assertEqual([(form["client_id"], form["token"]) for form in forms], [(old["client_id"], refresh)])
+        self.assertEqual(self.stored(), {})
+
+    def test_cancelling_after_acceptance_keeps_the_earlier_sign_in_for_disconnect(self):
+        self.install_first_release()
+        old, refresh = self.legacy_chatgpt()
+        config = self.home / ".config/panhue"
+        (config / "ai.json").write_text(json.dumps(old))
+        self.install()
+        stored = self.stored()
+        command = [str(self.installed), "--connect"]
+        shown = self.at_a_terminal(command, (b"press Return to skip: ", b"1\r"),
+                                   (b"sign-in? [y/N] ", b"y\r"),
+                                   (b"press Return to cancel: ", b"\r"), code=1)
+        self.assertIn("no account was chosen", shown)
+        self.at_a_terminal(command, (b"press Return to skip: ", b"\r"))
+        self.assertEqual(self.provider.seen, [])
+        self.assertEqual(self.stored(), stored)
+        self.disconnects_earlier_chatgpt(old, refresh)
+
+    def install_first_release(self):
+        """0.1.0 as it was released, from the repository's own history."""
+        archive, folder = self.home / "first.zip", self.home / "first"
+        self.git("archive", "--format=zip", "-o", str(archive), "506a2a6", cwd=REPO)
+        with zipfile.ZipFile(archive) as bundle:
+            bundle.extractall(folder)
+        (folder / "install").chmod(0o755)
+        # 0.1.0 also knew services this version has no address for
+        self.addresses.update(GEMINI_API=self.provider.url + "/v1beta", ANTHROPIC_API=self.provider.url + "/v1")
+        self.redirect_helper(folder / "ai/panhue_ai.py")
+        for name in ("GEMINI_API", "ANTHROPIC_API"):
+            del self.addresses[name]
+        self.install(script=folder / "install")
+
+    def test_an_update_that_cannot_switch_back_keeps_a_program_for_undo(self):
+        self.install_first_release()
+        config = self.home / ".config/panhue"
+        config.mkdir(parents=True, exist_ok=True)
+        (config / "ai.json").write_text(json.dumps(
+            {"provider": "chatgpt", "model": "gpt-6-luna", "id": "abc", "destination": "there",
+             "client_id": "oaiapp_1", "subject": "user-1"}))
+        record = base64.b64encode(json.dumps({"access": "a", "refresh": "r", "expires": 0}).encode()).decode()
+        (self.home / "keychain.json").write_text(json.dumps({"panhue-chatgpt-abc-0": f"1.{record}"}))
+        first = self.installed.read_bytes()
+        faulty = self.home / "faulty"
+        faulty.mkdir()
+        # The undo command cannot be written, and the version link can be moved only once
+        (faulty / "mv").write_text('#!/bin/sh\nfor a; do case "$a" in\n'
+                                   '  */share/panhue/install) exit 1;;\n'
+                                   '  */share/panhue/current) [ -e "$HOME/moved" ] && exit 1; : > "$HOME/moved";;\n'
+                                   'esac; done\nexec /bin/mv "$@"\n')
+        (faulty / "mv").chmod(0o755)
+        output = self.install(code=1, env={"PATH": f"{faulty}:/usr/bin:/bin"})
+        self.assertIn("the new version stays installed", output)
+        self.assertIn("run ./install --uninstall from this download", output)
+        self.assertNotIn("Nothing was updated.", output)
+        current = self.home / ".local/share/panhue/current"
+        self.assertTrue((current / "ai/panhue_ai.py").is_file())
+        self.assertNotIn("destination", json.loads((config / "ai.json").read_text()))
+        self.assertEqual(self.installed.read_bytes(), first)
+        # As if an account had been connected before undoing
+        (config / "ai-accounts.json").write_text(json.dumps({"accounts": [{"client_id": "oaiapp_1"}]}))
+        self.install("--uninstall")
+        self.assertEqual(self.stored(), {})
+        self.assertEqual([p.name for p in config.iterdir() if p.name.startswith("ai")], [])
+        self.assertFalse((self.home / ".local/share/panhue").exists())
+
+    def test_an_update_that_cannot_restore_the_connection_says_it_is_paused(self):
+        self.install_first_release()
+        config = self.home / ".config/panhue"
+        config.mkdir(parents=True, exist_ok=True)
+        (config / "ai.json").write_text(json.dumps(
+            {"provider": "chatgpt", "id": "abc", "destination": "there", "client_id": "oaiapp_1"}))
+        current = self.home / ".local/share/panhue/current"
+        before = current.readlink()
+        faulty = self.home / "faulty"
+        faulty.mkdir()
+        for name, pattern in (("switch fails", "*/share/panhue/current"),
+                              ("undo command fails", "*/share/panhue/install")):
+            with self.subTest(name):
+                (config / "ai.json").write_text(json.dumps(
+                    {"provider": "chatgpt", "id": "abc", "destination": "there", "client_id": "oaiapp_1"}))
+                moved = self.home / "moved"
+                moved.unlink(missing_ok=True)
+                # The switch back has to work for the second case
+                (faulty / "mv").write_text('#!/bin/sh\nfor a; do case "$a" in\n'
+                                           f'  {pattern}|*/.config/panhue/ai.json) exit 1;;\n'
+                                           'esac; done\nexec /bin/mv "$@"\n')
+                (faulty / "mv").chmod(0o755)
+                output = self.install(code=1, env={"PATH": f"{faulty}:/usr/bin:/bin"})
+                self.assertIn("The earlier version is still selected", output)
+                self.assertIn("Run ./install again before you connect.", output)
+                self.assertNotIn("Nothing was updated.", output)
+                self.assertNotIn("--connect", output)
+                self.assertEqual(current.readlink(), before)
+                self.assertNotIn("destination", json.loads((config / "ai.json").read_text()))
+
+    def test_an_update_that_does_not_finish_leaves_0_1_0_and_its_undo_working(self):
+        self.install_first_release()
+        config = self.home / ".config/panhue"
+        config.mkdir(parents=True, exist_ok=True)
+        old = json.dumps({"provider": "chatgpt", "model": "gpt-6-luna", "id": "abc", "destination": "there",
+                          "client_id": "oaiapp_1", "subject": "user-1"})
+        (config / "ai.json").write_text(old)
+        record = base64.b64encode(json.dumps({"access": "a", "refresh": "r", "expires": 0}).encode()).decode()
+        (self.home / "keychain.json").write_text(json.dumps({"panhue-chatgpt-abc-0": f"1.{record}"}))
+        current = self.home / ".local/share/panhue/current"
+        before = (current.readlink(), self.installed.read_bytes(), old.encode())
+        faulty = self.home / "faulty"
+        faulty.mkdir()
+
+        def broken_mv(pattern):
+            (faulty / "mv").write_text(f'#!/bin/sh\nfor a; do case "$a" in {pattern}) exit 1;; esac; done\n'
+                                       'exec /bin/mv "$@"\n')
+            (faulty / "mv").chmod(0o755)
+            return {"PATH": f"{faulty}:/usr/bin:/bin"}
+
+        helper, script = self.download / "ai/panhue_ai.py", self.download / "install"
+        whole = {helper: helper.read_text(), script: script.read_text()}
+        for name, path, found, instead, env, said in (
+            ("hold fails", helper, "def hold_earlier():\n", "def hold_earlier():\n    sys.exit(1)\n", None,
+             "Could not pause"),
+            ("no developer tools", script, "/usr/bin/xcode-select -p", "/usr/bin/false", None,
+             "developer tools"),
+            ("switch fails", None, "", "", "*/current", "Could not switch"),
+            ("launcher fails", None, "", "", "*/share/panhue/install", "Could not prepare the undo command"),
+        ):
+            with self.subTest(name):
+                if path:
+                    self.assertEqual(whole[path].count(found), 1)
+                    path.write_text(whole[path].replace(found, instead))
+                output = self.install(code=1, env=broken_mv(env) if env else None)
+                self.assertIn(said, output)
+                self.assertIn("Nothing was updated.", output)
+                self.assertEqual((current.readlink(), self.installed.read_bytes(),
+                                  (config / "ai.json").read_bytes()), before)
+                if path:
+                    path.write_text(whole[path])
+        self.install("--uninstall", script=self.installed)
+        self.assertEqual(self.stored(), {})
+        self.assertFalse((self.home / ".local/share/panhue").exists())
+
+    def test_undo_leaves_a_notice_file_it_did_not_put_beside_an_earlier_version(self):
+        self.install()
+        current = (self.home / ".local/share/panhue/current").resolve()
+        manifest = self.home / ".local/share/panhue/manifest"
+        # An earlier version's folder has no claim for a notice
+        manifest.write_text("".join(line for line in manifest.read_text().splitlines(True)
+                                    if not line.startswith("notice/")))
+        (current / "PRIVACY.md").write_text("mine\n")
+        self.install("--uninstall", script=self.installed)
+        self.assertEqual((current / "PRIVACY.md").read_text(), "mine\n")
+
+    def test_undo_removes_the_connection_even_when_the_provider_is_unreachable(self):
+        self.install()
+        config = self.home / ".config/panhue"
+        config.mkdir(parents=True, exist_ok=True)
+        (config / "ai.json").write_text(json.dumps({
+            "provider": "chatgpt", "model": "gpt-6-luna", "id": "abc", "address": self.provider.url + "/v1/responses",
+            "client_id": "oaiapp_1", "subject": "user-1", "account": "a@example.com", "notice": NOTICE}))
+        (config / "ai-projects").write_text("project\t/x\tdocs\n")
+        record = base64.b64encode(json.dumps({"access": "a", "refresh": "r", "expires": 0}).encode()).decode()
+        (self.home / "keychain.json").write_text(json.dumps({"panhue-chatgpt-abc-0": f"1.{record}"}))
+        (config / "ai-owned.json").write_text(json.dumps([{"provider": "chatgpt", "id": "abc",
+                                                           "client_id": "oaiapp_1"}]))
+        (config / "ai-accounts.json").write_text(json.dumps({"accounts": [
+            {"client_id": "oaiapp_1", "subject": "user-1", "account": "a@example.com"}]}))
+        host = self.home / ".local/state/panhue/ai-host-id"
+        host.parent.mkdir(parents=True, exist_ok=True)
+        host.write_text("urn:uuid:11111111-2222-4333-8444-555555555555\n")
+        # The notice stays readable from the installed copy once the download is gone
+        self.assertEqual(self.install("--privacy", script=self.installed), (REPO / "PRIVACY.md").read_text())
+        self.assertIn("gpt-6-luna", self.install("--status", script=self.installed))
+        self.provider.close()
+        (self.home / "keychain-locked").write_text("")
+        self.assertIn("Run this again.", self.install("--uninstall", script=self.installed, code=1))
+        (self.home / "keychain-locked").unlink()
+        output = self.install("--uninstall", script=self.installed)
+        self.assertIn("did not confirm the sign-out", output)
+        self.assertEqual(self.stored(), {})
+        # The account list goes with the program; the installation ID stays, as the notice says
+        self.assertEqual(sorted(p.name for p in config.iterdir()), ["rules"])
+        self.assertTrue(host.exists())
+        self.assertEqual((self.home / ".zshrc").read_text(), "export KEEP=1\n")
+        self.assertFalse((self.home / ".local/share/panhue").exists())
+
+    def test_undo_keeps_what_it_cannot_read_and_still_finds_an_unlisted_key(self):
+        # Review finding: disconnect and undo must not report success over an unreadable record
+        self.install()
+        config = self.home / ".config/panhue"
+        config.mkdir(parents=True, exist_ok=True)
+        active = json.dumps({"provider": "gemini", "model": "gemini-3-flash", "id": "abc",
+                             "destination": "there"})
+        listed = json.dumps([{"provider": "gemini", "id": "abc"}])
+        record = base64.b64encode(json.dumps({"key": "AIza-scratch-key"}).encode()).decode()
+        stored = {"panhue-gemini-abc-0": f"1.{record}"}
+        (self.home / "keychain.json").write_text(json.dumps(stored))
+        for name in ("ai.json", "ai-owned.json"):
+            with self.subTest(name):
+                (config / "ai.json").write_text(active)
+                (config / "ai-owned.json").write_text(listed)
+                cut_off = (config / name).read_text()[:-7]
+                (config / name).write_text(cut_off)
+                for command in ("--disconnect", "--uninstall"):
+                    output = self.install(command, script=self.installed, code=1)
+                    self.assertIn(f"{name} cannot be read", output)
+                    self.assertEqual((config / name).read_text(), cut_off)
+                    self.assertTrue((config / "ai.json").exists())
+                    self.assertEqual(self.stored(), stored)
+        (config / "ai.json").write_text(active)
+        (config / "ai-owned.json").unlink()
+        self.install("--uninstall", script=self.installed)
+        self.assertEqual(self.stored(), {})
+
+    def test_undo_removes_a_claude_sign_in_whose_list_entry_is_incomplete(self):
+        # Review finding: disconnect must not discard the only complete cleanup record
+        self.install()
+        config = self.home / ".config/panhue"
+        folder = config / "claude-abc"
+        folder.mkdir(parents=True)
+        active = {"provider": "claude-login", "model": "claude-haiku-5-5", "id": "abc",
+                  "destination": "there", "ant": "/usr/bin/true", "folder": str(folder)}
+        (config / "ai.json").write_text(json.dumps({k: v for k, v in active.items() if k != "folder"}))
+        self.assertIn("ai.json cannot be read", self.install("--uninstall", script=self.installed, code=1))
+        self.assertTrue(folder.exists())
+        (config / "ai.json").write_text(json.dumps(active))
+        (config / "ai-owned.json").write_text(json.dumps([{"provider": "claude-login", "id": "abc"}]))
+        self.install("--uninstall", script=self.installed)
+        self.assertFalse(folder.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

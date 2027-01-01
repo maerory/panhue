@@ -1,0 +1,25 @@
+#!/bin/zsh -f
+# A test shell with Panhue in this pane. It reads and changes none of your settings.
+if [[ "$TERM_PROGRAM" != ghostty || -n "$TMUX$STY" ]]; then
+  print -u2 -r -- "Run this in a Ghostty pane, outside tmux and screen."
+  exit 1
+fi
+repo=${0:A:h}
+resources=${GHOSTTY_RESOURCES_DIR:-/Applications/Ghostty.app/Contents/Resources/ghostty}
+# New and private each time: a reused one could hold links to real startup files
+scratch=$(/usr/bin/mktemp -d "${${TMPDIR:-/tmp}%/}/panhue-try.XXXXXX") || exit 1
+trap '/bin/rm -rf -- $scratch' EXIT
+print -r -- "PROMPT='panhue try %1~ %% '
+source ${(q)repo}/core/panhue.zsh
+print -r -- 'Look at this pane'\''s color and title; cd to another Git project to change both. exit returns.'" >| $scratch/.zshrc || exit 1
+
+env -i HOME=$scratch PATH=/usr/bin:/bin TERM=$TERM ${TERMINFO:+TERMINFO=$TERMINFO} \
+  LANG=${LANG:-en_US.UTF-8} TERM_PROGRAM=ghostty TERM_PROGRAM_VERSION=$TERM_PROGRAM_VERSION \
+  GHOSTTY_RESOURCES_DIR=$resources GHOSTTY_SHELL_FEATURES=path,title \
+  ZDOTDIR=$resources/shell-integration/zsh GHOSTTY_ZSH_ZDOTDIR=$scratch /bin/zsh -i
+
+# Back to Ghostty's configured colors; your shell sets its title at its next prompt
+source $repo/core/themes.zsh
+_panhue_apply ''
+print -rn -- $'\e]2;\a'
+exit 0

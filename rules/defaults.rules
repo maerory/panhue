@@ -1,0 +1,23 @@
+# type  command words that must start the command
+# Types: remote (Toy Chest), serving (Gruvbox Dark), agent (Rose Pine Dawn).
+# Add your own in ~/.config/panhue/rules; this file is replaced on each install.
+
+agent    claude
+
+serving  gcloud compute start-iap-tunnel
+serving  gcloud beta compute start-iap-tunnel
+serving  kubectl port-forward
+serving  cloudflared tunnel
+serving  ngrok
+serving  serve
+serving  pnpm dev
+serving  pnpm run dev
+serving  npm run dev
+serving  npm start
+serving  yarn dev
+serving  bun dev
+serving  bun run dev
+serving  next dev
+serving  vite dev
+serving  python -m http.server
+serving  python3 -m http.server
