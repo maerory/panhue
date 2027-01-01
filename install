@@ -23,21 +23,32 @@ title_end='# <<< panhue titles <<<'
 
 die() { print -u2 -r -- "$*"; exit 1 }
 
+# How the person ran this, so that messages name a command they have
+if [[ "$PANHUE_COMMAND" == panhue ]]; then
+  run="panhue install" with="panhue " source_name=""
+else
+  run="./install" with="./install --" source_name=" from this download"
+fi
+
 usage() {
-  print -r -- "Usage:
-  ./install --check                 report what would change; changes nothing
-  ./install                         install, after backing up your startup file
-  ./install --take-over-wrappers    install; Panhue owns colors and titles
-  ./install --keep-wrappers         install; your own color functions stay active
-  ./install --show-titles [--yes]   preview, then make Ghostty's title bar visible
-  ./install --connect               connect to OpenAI for AI titles (optional)
-  ./install --status                show the AI title connection
-  ./install --disconnect            remove the AI title connection
-  ./install --privacy               read the ChatGPT sign-in privacy notice
-  ./install --accounts              list or remove saved ChatGPT accounts
-  ./install --manage-usage          open ChatGPT's usage settings
-  ./install --resume                ask ChatGPT again after a pause
-  ./install --uninstall             remove what Panhue added"
+  local command text
+  print -r -- "Usage:"
+  for command text in \
+    "${with}check" "report what would change; changes nothing" \
+    "$run" "install, after backing up your startup file" \
+    "$run --take-over-wrappers" "install; Panhue owns colors and titles" \
+    "$run --keep-wrappers" "install; your own color functions stay active" \
+    "${with}show-titles [--yes]" "preview, then make Ghostty's title bar visible" \
+    "${with}connect" "connect to OpenAI for AI titles (optional)" \
+    "${with}status" "show the AI title connection" \
+    "${with}disconnect" "remove the AI title connection" \
+    "${with}privacy" "read the ChatGPT sign-in privacy notice" \
+    "${with}accounts" "list or remove saved ChatGPT accounts" \
+    "${with}manage-usage" "open ChatGPT's usage settings" \
+    "${with}resume" "ask ChatGPT again after a pause" \
+    "${with}uninstall" "remove what Panhue added"; do
+    print -r -- "  ${(r:36:)command}$text"
+  done
 }
 
 # Each version lives in its own folder and "current" points at one. The startup
@@ -135,7 +146,7 @@ restore_file() {
 abandon() {
   remove_version $1
   restore_file "$2" "$3" && die "$4 Nothing was updated."
-  die "$4 The earlier version is still selected and its AI connection is paused. Run ./install again before you connect."
+  die "$4 The earlier version is still selected and its AI connection is paused. Run $run again before you connect."
 }
 switch_to() {
   local next="$dest/.next-$$"
@@ -269,7 +280,7 @@ find_zshrc() {
     local -a lines=("${(@f)mapfile[$HOME/.zshenv]}")
     local -a code=(${lines:#[[:space:]]#(\#*|)})
     (( ! ${#code} )) ||
-      die "Nothing changed. Your .zshenv may move your startup file. Say where it is: ZDOTDIR=\$HOME ./install, or name the other folder."
+      die "Nothing changed. Your .zshenv may move your startup file. Say where it is: ZDOTDIR=\$HOME $run, or name the other folder."
   fi
   local recorded=""
   [[ -f "$dest/added-zshrc.path" ]] && recorded="$(<$dest/added-zshrc.path)"
@@ -396,7 +407,7 @@ check() {
   fi
   ghostty_setting macos-titlebar-style
   if [[ "$REPLY" == hidden ]]; then
-    print -r -- "Titles: your Ghostty title bar is hidden. Run ./install --show-titles to see titles."
+    print -r -- "Titles: your Ghostty title bar is hidden. Run ${with}show-titles to see titles."
   fi
 }
 
@@ -412,7 +423,7 @@ install() {
   find_conflicts
   if (( ${#reply} )) && [[ -z "$choice" && ! -f "$dest/current/settings.zsh" ]]; then
     print -u2 -r -- "Stopped, nothing changed. Your startup file also sets colors or titles: ${(j:, :)reply}"
-    print -u2 -r -- "Run ./install --check, then install with --take-over-wrappers or --keep-wrappers."
+    print -u2 -r -- "Run ${with}check, then $run with --take-over-wrappers or --keep-wrappers."
     exit 2
   fi
   local seen="" seen_target=${zshrc:A}
@@ -466,11 +477,13 @@ install() {
     { [[ -x "$dest/install" ]] || command chmod 755 "$dest/install" } || {
     # The new version is deleted only once nothing points to it: undo needs the program there
     if [[ -n "$previous" ]]; then switch_to "$previous"; else command rm -f "$dest/current"; fi ||
-      die "Could not prepare the undo command or switch back, so the new version stays installed and an earlier AI connection stays paused. Fix the cause, such as a full disk, then run ./install again. To remove Panhue instead, run ./install --uninstall from this download, not the installed command."
+      die "Could not prepare the undo command or switch back, so the new version stays installed and an earlier AI connection stays paused. Fix the cause, such as a full disk, then run $run again. To remove Panhue instead, run ${with}uninstall$source_name, not the installed command."
     abandon $version "$connection" "$unheld" "Could not prepare the undo command."
   }
   if [[ ! -e "$rules_dir/rules" && ! -L "$rules_dir/rules" ]]; then
-    command cp "$src/rules/private.example.rules" "$rules_dir/rules" || die "Could not create $rules_dir/rules."
+    # The source may be read-only, as Homebrew's files are; this copy is the person's to edit
+    command cp "$src/rules/private.example.rules" "$rules_dir/rules" && command chmod u+w "$rules_dir/rules" ||
+      die "Could not create $rules_dir/rules."
   fi
 
   if [[ $state == intact ]]; then
@@ -480,7 +493,11 @@ install() {
     print -r -- "Added Panhue to $zshrc"
   fi
   print -r -- "Installed. Open a new Ghostty window to see it."
-  print -r -- "Undo: $dest/install --uninstall"
+  if [[ "$PANHUE_COMMAND" == panhue ]]; then
+    print -r -- "Undo: panhue uninstall"
+  else
+    print -r -- "Undo: $dest/install --uninstall"
+  fi
   offer_ai
 }
 
@@ -507,7 +524,7 @@ listed_chatgpt_needs_pause() {
 # Runs the AI title helper from the installed copy
 ai() {
   local helper="$dest/current/ai/panhue_ai.py"
-  [[ -f "$manifest" && -f "$helper" ]] || die "Install Panhue first: ./install"
+  [[ -f "$manifest" && -f "$helper" ]] || die "Install Panhue first: $run"
   have_python ||
     die "AI titles need the Python in Apple's developer tools. Run xcode-select --install, then retry."
   /usr/bin/python3 -I -B "$helper" "$1"
@@ -531,7 +548,7 @@ offer_ai() {
 
 show_titles() {
   local confirmed=$1 file
-  [[ -f "$manifest" ]] || die "Install Panhue first: ./install"
+  [[ -f "$manifest" ]] || die "Install Panhue first: $run"
   lock
   require_owned $records
   # The file edited earlier may no longer be one Ghostty reads
@@ -680,6 +697,7 @@ uninstall() {
   print -r -- "Panhue is removed. Your private rules in $rules_dir, the backups and the"
   print -r -- "remembered colors in ~/.local/state/panhue and ~/.cache/panhue are kept."
   print -r -- "Open a new Ghostty window to get the original behavior back."
+  [[ "$PANHUE_COMMAND" != panhue ]] || print -r -- "To remove the panhue command too: brew uninstall panhue"
 }
 
 case "$*" in

@@ -1,13 +1,19 @@
-# Panhue 0.2.0
+# Panhue 0.2.1
 
-Panhue 0.2.0 includes per-pane Ghostty themes and titles, plus optional syntax
+Panhue 0.2.1 can be installed with one line from Homebrew and adds the `panhue`
+command; see [Install with Homebrew](README.md#install-with-homebrew). Colors,
+titles and AI titles work as in 0.2.0.
+
+## Since 0.1.0
+
+Panhue 0.2 includes per-pane Ghostty themes and titles, plus optional syntax
 colors that follow the pane's theme. Syntax colors stay off until you set
 `PANHUE_SYNTAX_COLORS` in `~/.config/panhue/config.zsh`. AI titles also remain
 optional and require an explicit connection.
 
 AI titles connect in one of two ways: Continue with ChatGPT, or an OpenAI API
 key, which has not been checked live with this version. Gemini and Claude
-connections are not part of 0.2.0. If 0.1.0 connected one, it sends nothing
+connections are not part of 0.2. If 0.1.0 connected one, it sends nothing
 after the update and `--status` says so; remove it with `--disconnect` or
 replace it with `--connect`, and close panes that were open during the update.
 See [the README](README.md#gemini-and-claude-connections-from-an-earlier-version).
@@ -24,21 +30,24 @@ later. Panhue's automated tests have run on macOS 26.7.5 with Ghostty 1.4.0.
 
 ## Download and verify
 
-On this repository's GitHub Releases page, download `panhue-0.2.0.zip` and
-`SHA256SUMS` from release v0.2.0 into the same folder. In Terminal, change to
+On this repository's GitHub Releases page, download `panhue-0.2.1.zip` and
+`SHA256SUMS` from release v0.2.1 into the same folder. In Terminal, change to
 that folder and run:
 
 ```sh
 shasum -a 256 -c SHA256SUMS
 ```
 
-Continue only when it prints `panhue-0.2.0.zip: OK`. Do not install a ZIP whose
+Continue only when it prints `panhue-0.2.1.zip: OK`. Do not install a ZIP whose
 checksum does not match. If Safari automatically unpacks the ZIP and moves the
 original to the Trash, turn off “Open safe files after downloading” in Safari's
 General settings before downloading, or restore the ZIP from the Trash before
 checking it.
 
 ## Update
+
+A Homebrew install updates as the README's
+[Install with Homebrew](README.md#install-with-homebrew) section says. For a ZIP:
 
 Download both files for the newer release into a new folder and verify the ZIP
 with the command above. Unpack the verified ZIP, then follow the README's

@@ -16,8 +16,44 @@ offline. It contacts no one unless you connect an AI service: connecting signs
 you in and sends one fixed test that you confirm, and after that only projects
 you allow are sent (see [AI titles](#ai-titles-optional)).
 
-Panhue 0.2.0 is offered as a ZIP on this repository's GitHub Releases page.
-[Release 0.2.0](RELEASES.md) explains how to download and verify it.
+## Install with Homebrew
+
+With [Ghostty](https://ghostty.org) and [Homebrew](https://brew.sh) installed,
+paste this line into Terminal:
+
+```sh
+brew install maerory/tap/panhue && panhue install
+```
+
+Homebrew puts the `panhue` command on your Mac, and `panhue install` then does
+everything described under [Install by hand](#install-by-hand): it backs up your
+startup file, adds three lines and copies Panhue into your home folder. If it
+stops and mentions your own color functions, run `panhue install` again with the
+choice [described below](#if-it-stops-and-mentions-your-own-color-functions).
+
+Upgrade:
+
+```sh
+brew update && brew upgrade panhue && panhue install
+```
+
+`brew upgrade` alone changes only the `panhue` command; your panes use the new
+version after `panhue install`, which keeps your earlier choice.
+
+Undo, in this order:
+
+```sh
+panhue uninstall
+brew uninstall panhue
+```
+
+If you removed the Homebrew package first, Panhue still runs; remove it with
+`~/.local/share/panhue/install --uninstall`.
+
+The same release is also a ZIP on this repository's GitHub Releases page.
+[Release 0.2.1](RELEASES.md) explains how to download and verify it. Where this
+page says `./install --something`, a Homebrew install uses `panhue something`,
+and `./install` alone is `panhue install`.
 
 ## Try it first
 

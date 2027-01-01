@@ -699,6 +699,27 @@ class Install(Scratch):
         self.assertNotIn("hunter2", self.install("--check"))
         self.assertEqual(self.snapshot(), before)
 
+    def test_the_panhue_command_installs_upgrades_and_undoes_from_read_only_files(self):
+        # As Homebrew lays it out: read-only files, reached through a link on the PATH
+        for path in self.download.rglob("*"):
+            if path.is_file():
+                path.chmod(0o555 if path.stat().st_mode & 0o111 else 0o444)
+        command = self.home / "bin/panhue"
+        command.symlink_to(self.download / "panhue")
+        self.assertIn("panhue uninstall", self.install(script=command))
+        self.assertEqual(self.rc.read_text(), self.ORIGINAL)
+        self.assertIn("Undo: panhue uninstall", self.install("install", script=command))
+        self.assertTrue(os.access(self.home / ".config/panhue/rules", os.W_OK))
+        once = self.rc.read_text()
+        self.install("install", script=command)
+        self.assertEqual(self.rc.read_text(), once)
+        self.assertIn("brew uninstall panhue", self.install("uninstall", script=command))
+        self.assertEqual(self.rc.read_text(), self.ORIGINAL)
+        self.rc.write_text("ghostty_apply_theme() { : }\n")
+        stopped = self.install("install", script=command, code=2)
+        self.assertIn("Run panhue check, then panhue install with", stopped)
+        self.assertNotIn("./install", stopped)
+
     def test_install_twice_then_undo_restores_the_startup_file(self):
         for original in (self.ORIGINAL, "PROMPT=x"):
             with self.subTest(original):

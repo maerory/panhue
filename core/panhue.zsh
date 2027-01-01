@@ -27,7 +27,7 @@ if (( ! ${+PANHUE_TAKE_OVER_WRAPPERS} )); then
     local -a found=(${(k)functions[(I)(ghostty_apply_theme|ghostty_reset_theme|_ghostty_title|_gw_precmd|_gw_preexec)]})
     (( ${#found} )) || return 0
     print -r -- "Panhue is off: your shell already sets colors or titles (${(oj:, :)found})."
-    print -r -- "Choose one in your download folder: ./install --take-over-wrappers or --keep-wrappers"
+    print -r -- "Choose one: run panhue install (Homebrew) or ./install (download) with --take-over-wrappers or --keep-wrappers"
     # A reload can bring a wrapper into a pane where Panhue already runs
     autoload -Uz add-zsh-hook
     add-zsh-hook -d precmd _panhue_precmd

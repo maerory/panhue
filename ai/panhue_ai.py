@@ -1110,7 +1110,7 @@ Never commands, arguments, paths, files or output.
         print(f"\nNot connected: {error if isinstance(error, Failed) else 'cancelled'}.")
         if getattr(error, "code", "") == "subscription_sharing_usage_limit_exceeded":
             print(usage_limit())
-        print("Titles keep working without AI. Try again with: ./install --connect")
+        print("Titles keep working without AI. To try again, run the installer with --connect.")
         return 1
     use(new)
     print(f"Connected. The test came back as: {title}")

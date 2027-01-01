@@ -1,0 +1,10 @@
+#!/bin/zsh -f
+# The command Homebrew puts on the PATH: each word names one of ./install's choices.
+here=${0:A:h}
+case "$1" in
+  install) shift ;;
+  check|show-titles|connect|status|disconnect|privacy|accounts|manage-usage|resume|uninstall)
+    set -- "--$1" "${@:2}" ;;
+  ''|help) set -- --help ;;
+esac
+PANHUE_COMMAND=panhue exec "$here/install" "$@"
