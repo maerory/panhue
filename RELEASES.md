@@ -44,6 +44,22 @@ original to the Trash, turn off “Open safe files after downloading” in Safar
 General settings before downloading, or restore the ZIP from the Trash before
 checking it.
 
+## First install
+
+If you have [Homebrew](https://brew.sh), run this in Terminal:
+
+```sh
+brew install maerory/tap/panhue && panhue install
+```
+
+Without Homebrew, verify the ZIP as described above, then unpack it. In the
+unpacked folder, run `./install --check` and then `./install`. To preview
+Panhue without changing your settings, see [Try it first](README.md#try-it-first).
+
+Open a new Ghostty window after installing. See the README for
+[manual setup](README.md#install-by-hand) and how to
+[undo the install](README.md#undo).
+
 ## Update
 
 A Homebrew install updates as the README's
@@ -53,7 +69,3 @@ Download both files for the newer release into a new folder and verify the ZIP
 with the command above. Unpack the verified ZIP, then follow the README's
 [Install by hand](README.md#install-by-hand) steps from the new folder. Running
 `./install` again updates Panhue without adding its startup lines twice.
-
-For previewing before a first install, see [Try it first](README.md#try-it-first).
-For installation and undo, see [Install by hand](README.md#install-by-hand) and
-[Undo](README.md#undo).
